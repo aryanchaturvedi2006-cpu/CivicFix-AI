@@ -1,6 +1,7 @@
 import express, { Express, Request, Response } from 'express';
 import helmet from 'helmet';
 import cors from 'cors';
+import path from 'path';
 import { env } from './config/env.js';
 import { apiRouter } from './routes/index.js';
 import { errorHandler } from './middlewares/error.middleware.js';
@@ -44,6 +45,17 @@ export function createApp(): Express {
   if (env.NODE_ENV !== 'test') {
     app.use(globalRateLimiter);
   }
+
+  // Safe static serving for uploaded media assets (directory browsing disabled, dotfiles ignored)
+  const uploadDir = path.resolve(process.cwd(), env.UPLOAD_DIR);
+  app.use(
+    '/uploads',
+    express.static(uploadDir, {
+      dotfiles: 'ignore',
+      index: false,
+      maxAge: '1d',
+    })
+  );
 
   // Mount API Router under prefix (e.g. /api/v1)
   app.use(env.API_PREFIX, apiRouter);
