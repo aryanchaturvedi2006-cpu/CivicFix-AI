@@ -194,26 +194,14 @@ export class AuthService {
   }
 
   /**
-   * Revokes the refresh token session on logout.
+   * Revokes the refresh token session on logout and logs the audit event.
    */
   public static async logout(
     refreshToken: string,
-    userId?: string,
     userAgent?: string,
     ipAddress?: string
   ): Promise<void> {
-    await TokenService.revokeSession(refreshToken);
-
-    if (userId) {
-      await AuditService.log({
-        userId,
-        action: 'USER_LOGOUT',
-        entity: 'User',
-        entityId: userId,
-        ipAddress,
-        userAgent,
-      });
-    }
+    await TokenService.revokeSession(refreshToken, userAgent, ipAddress);
   }
 
   /**

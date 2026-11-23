@@ -1,10 +1,46 @@
 import { describe, it, expect } from 'vitest';
-import { ComplaintStateMachine } from '../../src/services/state-machine.service.js';
+import { ComplaintStateMachine, SYSTEM_ROLE } from '../../src/services/state-machine.service.js';
 import { ComplaintStatus } from '../../src/constants/status.js';
 import { Role } from '../../src/constants/roles.js';
 import { ValidationError, ForbiddenError } from '../../src/utils/errors.js';
 
 describe('ComplaintStateMachine Unit Tests', () => {
+  it('should permit SYSTEM context to transition SUBMITTED -> AI_PROCESSED and AI_PROCESSED -> PENDING_REVIEW', () => {
+    expect(() => {
+      ComplaintStateMachine.validateTransition(
+        ComplaintStatus.SUBMITTED,
+        ComplaintStatus.AI_PROCESSED,
+        SYSTEM_ROLE
+      );
+    }).not.toThrow();
+
+    expect(() => {
+      ComplaintStateMachine.validateTransition(
+        ComplaintStatus.AI_PROCESSED,
+        ComplaintStatus.PENDING_REVIEW,
+        SYSTEM_ROLE
+      );
+    }).not.toThrow();
+  });
+
+  it('should reject CITIZEN or WORKER attempting SUBMITTED -> AI_PROCESSED', () => {
+    expect(() => {
+      ComplaintStateMachine.validateTransition(
+        ComplaintStatus.SUBMITTED,
+        ComplaintStatus.AI_PROCESSED,
+        Role.CITIZEN
+      );
+    }).toThrow(ForbiddenError);
+
+    expect(() => {
+      ComplaintStateMachine.validateTransition(
+        ComplaintStatus.SUBMITTED,
+        ComplaintStatus.AI_PROCESSED,
+        Role.WORKER
+      );
+    }).toThrow(ForbiddenError);
+  });
+
   it('should permit AUTHORITY to transition PENDING_REVIEW -> ASSIGNED', () => {
     expect(() => {
       ComplaintStateMachine.validateTransition(

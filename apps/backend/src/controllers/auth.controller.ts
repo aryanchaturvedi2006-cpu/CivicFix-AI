@@ -61,9 +61,8 @@ export class AuthController {
       const { refreshToken } = req.body;
       const userAgent = req.headers['user-agent'];
       const ipAddress = req.ip || req.socket.remoteAddress;
-      const userId = req.user?.id;
 
-      await AuthService.logout(refreshToken, userId, userAgent, ipAddress);
+      await AuthService.logout(refreshToken, userAgent, ipAddress);
 
       sendSuccess(res, { message: 'Logged out successfully' });
     } catch (error) {

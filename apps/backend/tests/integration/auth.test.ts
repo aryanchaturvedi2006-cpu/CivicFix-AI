@@ -92,6 +92,29 @@ describe('Authentication Flow Integration Tests', () => {
       expect(res.body.error.code).toBe('EMAIL_IN_USE');
     });
 
+    it('should return 409 Conflict if phone number is already in use', async () => {
+      // First check (email) returns null, second check (phone) returns existing user
+      (prisma.user.findUnique as any)
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce({
+          id: 'existing-phone-id',
+          phone: '+919876543210',
+        });
+
+      const res = await request(app)
+        .post('/api/v1/auth/register')
+        .send({
+          email: 'unique@example.com',
+          password: 'SecurePassword123',
+          fullName: 'New Citizen',
+          phone: '+919876543210',
+        });
+
+      expect(res.status).toBe(409);
+      expect(res.body.success).toBe(false);
+      expect(res.body.error.code).toBe('PHONE_IN_USE');
+    });
+
     it('should return 400 Validation Error for weak password', async () => {
       const res = await request(app)
         .post('/api/v1/auth/register')
@@ -163,6 +186,29 @@ describe('Authentication Flow Integration Tests', () => {
       expect(res.body.success).toBe(false);
       expect(res.body.error.code).toBe('INVALID_CREDENTIALS');
     });
+
+    it('should reject deactivated user with 401 ACCOUNT_DEACTIVATED', async () => {
+      const passwordHash = await bcrypt.hash('CorrectPassword123', 10);
+      const mockInactiveUser = {
+        id: 'usr-inactive',
+        email: 'deactivated@civicfix.gov',
+        passwordHash,
+        isActive: false, // Deactivated account
+      };
+
+      (prisma.user.findUnique as any).mockResolvedValue(mockInactiveUser);
+
+      const res = await request(app)
+        .post('/api/v1/auth/login')
+        .send({
+          email: 'deactivated@civicfix.gov',
+          password: 'CorrectPassword123',
+        });
+
+      expect(res.status).toBe(401);
+      expect(res.body.success).toBe(false);
+      expect(res.body.error.code).toBe('ACCOUNT_DEACTIVATED');
+    });
   });
 
   describe('POST /api/v1/auth/refresh and Reuse Detection', () => {
@@ -221,6 +267,7 @@ describe('Authentication Flow Integration Tests', () => {
 
       (prisma.refreshToken.findUnique as any).mockResolvedValue(mockCompromisedSession);
       (prisma.refreshToken.updateMany as any).mockResolvedValue({ count: 3 });
+      (prisma.auditLog.create as any).mockResolvedValue({});
 
       const res = await request(app)
         .post('/api/v1/auth/refresh')
@@ -239,6 +286,137 @@ describe('Authentication Flow Integration Tests', () => {
           revokedAt: expect.any(Date),
         },
       });
+      // Verify persistent security audit log was written
+      expect(prisma.auditLog.create).toHaveBeenCalledWith({
+        data: expect.objectContaining({
+          userId: 'victim-user-1',
+          action: 'REFRESH_TOKEN_REUSE_DETECTED',
+          entity: 'RefreshToken',
+          entityId: 'session-old',
+        }),
+      });
+    });
+
+    it('should reject expired refresh token with 401 REFRESH_TOKEN_EXPIRED', async () => {
+      const expiredToken = 'expired-refresh-token';
+      const tokenHash = TokenService.hashToken(expiredToken);
+
+      const pastDate = new Date();
+      pastDate.setDate(pastDate.getDate() - 2); // 2 days in the past
+
+      const mockExpiredSession = {
+        id: 'session-expired',
+        tokenHash,
+        expiresAt: pastDate,
+        revokedAt: null,
+        replacedByTokenHash: null,
+        user: {
+          id: 'usr-1',
+          isActive: true,
+        },
+      };
+
+      (prisma.refreshToken.findUnique as any).mockResolvedValue(mockExpiredSession);
+      (prisma.refreshToken.update as any).mockResolvedValue({});
+
+      const res = await request(app)
+        .post('/api/v1/auth/refresh')
+        .send({ refreshToken: expiredToken });
+
+      expect(res.status).toBe(401);
+      expect(res.body.success).toBe(false);
+      expect(res.body.error.code).toBe('REFRESH_TOKEN_EXPIRED');
+      // Verify expired session is marked revoked
+      expect(prisma.refreshToken.update).toHaveBeenCalledWith({
+        where: { id: 'session-expired' },
+        data: { revokedAt: expect.any(Date) },
+      });
+    });
+
+    it('should reject refresh when user account is deactivated with 401 ACCOUNT_INACTIVE', async () => {
+      const rawToken = 'valid-token-for-inactive-user';
+      const tokenHash = TokenService.hashToken(rawToken);
+
+      const futureDate = new Date();
+      futureDate.setDate(futureDate.getDate() + 5);
+
+      const mockInactiveUserSession = {
+        id: 'session-valid',
+        tokenHash,
+        expiresAt: futureDate,
+        revokedAt: null,
+        replacedByTokenHash: null,
+        user: {
+          id: 'usr-inactive',
+          email: 'deactivated@civicfix.gov',
+          isActive: false, // Inactive user
+        },
+      };
+
+      (prisma.refreshToken.findUnique as any).mockResolvedValue(mockInactiveUserSession);
+
+      const res = await request(app)
+        .post('/api/v1/auth/refresh')
+        .send({ refreshToken: rawToken });
+
+      expect(res.status).toBe(401);
+      expect(res.body.success).toBe(false);
+      expect(res.body.error.code).toBe('ACCOUNT_INACTIVE');
+    });
+  });
+
+  describe('POST /api/v1/auth/logout', () => {
+    it('should revoke active refresh session and persist USER_LOGOUT audit log', async () => {
+      const rawToken = 'logout-refresh-token';
+      const tokenHash = TokenService.hashToken(rawToken);
+
+      const mockActiveSession = {
+        id: 'session-to-logout',
+        userId: 'usr-logout-target',
+        tokenHash,
+        revokedAt: null,
+      };
+
+      (prisma.refreshToken.findUnique as any).mockResolvedValue(mockActiveSession);
+      (prisma.refreshToken.update as any).mockResolvedValue({});
+      (prisma.auditLog.create as any).mockResolvedValue({});
+
+      const res = await request(app)
+        .post('/api/v1/auth/logout')
+        .send({ refreshToken: rawToken });
+
+      expect(res.status).toBe(200);
+      expect(res.body.success).toBe(true);
+      expect(res.body.data.message).toBe('Logged out successfully');
+
+      // Verify token was marked revoked
+      expect(prisma.refreshToken.update).toHaveBeenCalledWith({
+        where: { id: 'session-to-logout' },
+        data: { revokedAt: expect.any(Date) },
+      });
+
+      // Verify USER_LOGOUT was persisted in audit log with actual userId
+      expect(prisma.auditLog.create).toHaveBeenCalledWith({
+        data: expect.objectContaining({
+          userId: 'usr-logout-target',
+          action: 'USER_LOGOUT',
+          entity: 'RefreshToken',
+          entityId: 'session-to-logout',
+        }),
+      });
+    });
+
+    it('should handle nonexistent or already revoked refresh token during logout gracefully', async () => {
+      (prisma.refreshToken.findUnique as any).mockResolvedValue(null);
+
+      const res = await request(app)
+        .post('/api/v1/auth/logout')
+        .send({ refreshToken: 'nonexistent-token' });
+
+      expect(res.status).toBe(200);
+      expect(res.body.success).toBe(true);
+      expect(res.body.data.message).toBe('Logged out successfully');
+      expect(prisma.refreshToken.update).not.toHaveBeenCalled();
     });
   });
 

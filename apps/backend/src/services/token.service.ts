@@ -5,6 +5,7 @@ import { prisma } from '../config/prisma.js';
 import { Role } from '../constants/roles.js';
 import { UnauthorizedError } from '../utils/errors.js';
 import { logger } from '../utils/logger.util.js';
+import { AuditService } from './audit.service.js';
 
 export interface TokenPayload {
   sub: string;
@@ -133,6 +134,24 @@ export class TokenService {
         },
       });
 
+      // Record persistent security audit log
+      await AuditService.log({
+        userId: user.id,
+        action: 'REFRESH_TOKEN_REUSE_DETECTED',
+        entity: 'RefreshToken',
+        entityId: existingSession.id,
+        oldValues: {
+          sessionId: existingSession.id,
+          revokedAt: existingSession.revokedAt,
+          replacedByTokenHash: existingSession.replacedByTokenHash ? '[REPLACED]' : null,
+        },
+        newValues: {
+          allUserSessionsRevoked: true,
+        },
+        ipAddress,
+        userAgent,
+      });
+
       throw new UnauthorizedError(
         'Compromised refresh token detected. All active sessions have been revoked for your security.',
         'TOKEN_REUSE_DETECTED'
@@ -199,19 +218,38 @@ export class TokenService {
   }
 
   /**
-   * Revokes a session on logout.
+   * Revokes a session on logout and logs the audit event.
    */
-  public static async revokeSession(rawRefreshToken: string): Promise<void> {
+  public static async revokeSession(
+    rawRefreshToken: string,
+    userAgent?: string,
+    ipAddress?: string
+  ): Promise<{ userId: string } | null> {
     const tokenHash = this.hashToken(rawRefreshToken);
     const session = await prisma.refreshToken.findUnique({
       where: { tokenHash },
     });
 
-    if (session && session.revokedAt === null) {
+    if (!session) {
+      return null;
+    }
+
+    if (session.revokedAt === null) {
       await prisma.refreshToken.update({
         where: { id: session.id },
         data: { revokedAt: new Date() },
       });
+
+      await AuditService.log({
+        userId: session.userId,
+        action: 'USER_LOGOUT',
+        entity: 'RefreshToken',
+        entityId: session.id,
+        ipAddress,
+        userAgent,
+      });
     }
+
+    return { userId: session.userId };
   }
 }
