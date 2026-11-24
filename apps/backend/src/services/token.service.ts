@@ -1,9 +1,10 @@
 import crypto from 'crypto';
 import jwt from 'jsonwebtoken';
+import mongoose from 'mongoose';
 import { env } from '../config/env.js';
-import { prisma } from '../config/prisma.js';
+import { RefreshTokenModel, IUser } from '../models/index.js';
 import { Role } from '../constants/roles.js';
-import { UnauthorizedError } from '../utils/errors.js';
+import { UnauthorizedError, InternalServerError } from '../utils/errors.js';
 import { logger } from '../utils/logger.util.js';
 import { AuditService } from './audit.service.js';
 
@@ -75,14 +76,16 @@ export class TokenService {
     const expiresAt = new Date();
     expiresAt.setDate(expiresAt.getDate() + env.JWT_REFRESH_EXPIRES_IN_DAYS);
 
-    await prisma.refreshToken.create({
-      data: {
-        userId: payload.sub,
-        tokenHash,
-        expiresAt,
-        userAgent,
-        ipAddress,
-      },
+    const parsedUserId = mongoose.Types.ObjectId.isValid(payload.sub)
+      ? new mongoose.Types.ObjectId(payload.sub)
+      : payload.sub;
+
+    await RefreshTokenModel.create({
+      userId: parsedUserId as any,
+      tokenHash,
+      expiresAt,
+      userAgent: userAgent ?? null,
+      ipAddress: ipAddress ?? null,
     });
 
     return {
@@ -102,10 +105,9 @@ export class TokenService {
   ): Promise<GeneratedTokens> {
     const tokenHash = this.hashToken(rawRefreshToken);
 
-    const existingSession = await prisma.refreshToken.findUnique({
-      where: { tokenHash },
-      include: { user: true },
-    });
+    const existingSession = await RefreshTokenModel.findOne({ tokenHash }).populate<{
+      userId: IUser & { _id: mongoose.Types.ObjectId; id: string };
+    }>('userId');
 
     // 1. Session does not exist
     if (!existingSession) {
@@ -113,35 +115,44 @@ export class TokenService {
       throw new UnauthorizedError('Invalid refresh token', 'REFRESH_TOKEN_INVALID');
     }
 
-    const { user } = existingSession;
+    const user = existingSession.userId;
+    const userIdStr = user?._id
+      ? user._id.toString()
+      : (user as any)?.id?.toString() || String(existingSession.userId);
+    const sessionIdStr = existingSession._id.toString();
+    const userObjectId = (user?._id
+      ? user._id
+      : (mongoose.Types.ObjectId.isValid(userIdStr)
+        ? new mongoose.Types.ObjectId(userIdStr)
+        : (existingSession.userId as unknown as mongoose.Types.ObjectId))) as mongoose.Types.ObjectId;
 
     // 2. Token reuse detection: Token was already revoked or replaced!
     if (existingSession.revokedAt !== null || existingSession.replacedByTokenHash !== null) {
       logger.error('CRITICAL: Refresh token reuse detected! Revoking all active sessions for user.', undefined, {
-        userId: user.id,
-        sessionId: existingSession.id,
+        userId: userIdStr,
+        sessionId: sessionIdStr,
         ipAddress,
       });
 
       // Revoke all active sessions for this user to protect compromised account
-      await prisma.refreshToken.updateMany({
-        where: {
-          userId: user.id,
+      await RefreshTokenModel.updateMany(
+        {
+          userId: userObjectId,
           revokedAt: null,
         },
-        data: {
-          revokedAt: new Date(),
-        },
-      });
+        {
+          $set: { revokedAt: new Date() },
+        }
+      );
 
       // Record persistent security audit log
       await AuditService.log({
-        userId: user.id,
+        userId: userIdStr,
         action: 'REFRESH_TOKEN_REUSE_DETECTED',
         entity: 'RefreshToken',
-        entityId: existingSession.id,
+        entityId: sessionIdStr,
         oldValues: {
-          sessionId: existingSession.id,
+          sessionId: sessionIdStr,
           revokedAt: existingSession.revokedAt,
           replacedByTokenHash: existingSession.replacedByTokenHash ? '[REPLACED]' : null,
         },
@@ -160,15 +171,15 @@ export class TokenService {
 
     // 3. Check expiration
     if (new Date() > existingSession.expiresAt) {
-      await prisma.refreshToken.update({
-        where: { id: existingSession.id },
-        data: { revokedAt: new Date() },
-      });
+      await RefreshTokenModel.updateOne(
+        { _id: existingSession._id },
+        { $set: { revokedAt: new Date() } }
+      );
       throw new UnauthorizedError('Refresh token has expired. Please sign in again.', 'REFRESH_TOKEN_EXPIRED');
     }
 
     // 4. Ensure user account is still active
-    if (!user.isActive) {
+    if (!user || !user.isActive) {
       throw new UnauthorizedError('User account is deactivated', 'ACCOUNT_INACTIVE');
     }
 
@@ -179,36 +190,95 @@ export class TokenService {
     const newExpiresAt = new Date();
     newExpiresAt.setDate(newExpiresAt.getDate() + env.JWT_REFRESH_EXPIRES_IN_DAYS);
 
+    const departmentIdStr = user.departmentId ? user.departmentId.toString() : null;
+
     const payload: TokenPayload = {
-      sub: user.id,
+      sub: userIdStr,
       email: user.email,
       role: user.role as Role,
       fullName: user.fullName,
-      departmentId: user.departmentId,
+      departmentId: departmentIdStr,
     };
 
     const newAccessToken = this.generateAccessToken(payload);
 
-    await prisma.$transaction([
-      // Invalidate the old token and link to successor
-      prisma.refreshToken.update({
-        where: { id: existingSession.id },
-        data: {
-          revokedAt: new Date(),
-          replacedByTokenHash: newTokenHash,
+    let session: mongoose.ClientSession | null = null;
+    try {
+      session = await mongoose.startSession();
+      session.startTransaction();
+    } catch (sessionErr) {
+      if (session) {
+        try {
+          await session.endSession();
+        } catch {
+          // Ignore session cleanup failure
+        }
+        session = null;
+      }
+
+      if (env.NODE_ENV === 'production') {
+        logger.error('Failed to initiate database transaction for token rotation in production', sessionErr, {
+          userId: userIdStr,
+          sessionId: sessionIdStr,
+        });
+        throw new InternalServerError('Unable to process secure session rotation. Please retry.');
+      }
+
+      logger.warn(
+        'MongoDB transactions unavailable or session start failed in non-production; falling back to non-transactional rotation',
+        { error: (sessionErr as Error).message }
+      );
+      session = null;
+    }
+
+    try {
+      const sessionOpt = session ? { session } : {};
+
+      await RefreshTokenModel.updateOne(
+        { _id: existingSession._id },
+        {
+          $set: {
+            revokedAt: new Date(),
+            replacedByTokenHash: newTokenHash,
+          },
         },
-      }),
-      // Store the new token
-      prisma.refreshToken.create({
-        data: {
-          userId: user.id,
-          tokenHash: newTokenHash,
-          expiresAt: newExpiresAt,
-          userAgent,
-          ipAddress,
-        },
-      }),
-    ]);
+        sessionOpt
+      );
+
+      await RefreshTokenModel.create(
+        [
+          {
+            userId: userObjectId,
+            tokenHash: newTokenHash,
+            expiresAt: newExpiresAt,
+            userAgent: userAgent ?? null,
+            ipAddress: ipAddress ?? null,
+          },
+        ],
+        sessionOpt
+      );
+
+      if (session) {
+        await session.commitTransaction();
+      }
+    } catch (txError) {
+      if (session) {
+        try {
+          await session.abortTransaction();
+        } catch (abortErr) {
+          logger.warn('Failed to abort transaction', { error: (abortErr as Error).message });
+        }
+      }
+      logger.error('Transaction failed during refresh token rotation', txError, {
+        userId: userIdStr,
+        sessionId: sessionIdStr,
+      });
+      throw txError;
+    } finally {
+      if (session) {
+        await session.endSession();
+      }
+    }
 
     return {
       accessToken: newAccessToken,
@@ -226,30 +296,31 @@ export class TokenService {
     ipAddress?: string
   ): Promise<{ userId: string } | null> {
     const tokenHash = this.hashToken(rawRefreshToken);
-    const session = await prisma.refreshToken.findUnique({
-      where: { tokenHash },
-    });
+    const session = await RefreshTokenModel.findOne({ tokenHash });
 
     if (!session) {
       return null;
     }
 
+    const sessionIdStr = session._id.toString();
+    const userIdStr = session.userId.toString();
+
     if (session.revokedAt === null) {
-      await prisma.refreshToken.update({
-        where: { id: session.id },
-        data: { revokedAt: new Date() },
-      });
+      await RefreshTokenModel.updateOne(
+        { _id: session._id },
+        { $set: { revokedAt: new Date() } }
+      );
 
       await AuditService.log({
-        userId: session.userId,
+        userId: userIdStr,
         action: 'USER_LOGOUT',
         entity: 'RefreshToken',
-        entityId: session.id,
-        ipAddress,
-        userAgent,
+        entityId: sessionIdStr,
+        ipAddress: ipAddress ?? null,
+        userAgent: userAgent ?? null,
       });
     }
 
-    return { userId: session.userId };
+    return { userId: userIdStr };
   }
 }

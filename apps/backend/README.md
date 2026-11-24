@@ -44,12 +44,18 @@ apps/backend/
 ### 1. Prerequisites
 * Node.js v20+ LTS
 * npm v10+
-* PostgreSQL v15+ (local instance or Docker)
+* MongoDB v7+ with single-node replica set (local instance, Docker, or MongoDB Atlas)
+* PostgreSQL v15+ (transitional during MERN migration)
 
 ### 2. Configure Environment
 Copy `.env.example` to `.env`:
 ```bash
 cp .env.example .env
+```
+Ensure `MONGODB_URI` and transitional `DATABASE_URL` are configured:
+```env
+MONGODB_URI=mongodb://localhost:27017/civicfix_db?replicaSet=rs0&directConnection=true
+DATABASE_URL=postgresql://civicfix:civicfix_secret@localhost:5432/civicfix_db?schema=public
 ```
 
 ### 3. Install Dependencies
@@ -58,7 +64,7 @@ npm install
 ```
 
 ### 4. Database Setup & Migrations
-Ensure PostgreSQL is running (e.g. `docker compose up -d` from project root `infrastructure/`), then run:
+Ensure database services are running (from project root run `docker compose -f infrastructure/docker-compose.yml up -d` to start both MongoDB with replica set `rs0` and PostgreSQL), then run:
 ```bash
 # Generate Prisma Client
 npm run prisma:generate
@@ -81,12 +87,43 @@ npm start
 ```
 
 ### 6. Running Tests
+
+#### Automated Test Suites
+The backend test suite is divided into isolated mocked tests and live MongoDB replica set integration tests:
+
+* **Mocked Unit & Integration Tests**: Fast, deterministic tests that mock database operations or execute in-memory.
+  * `tests/unit/upload.middleware.test.ts`: 14 tests (file count, size, MIME type, magic bytes, static serving).
+  * `tests/unit/complaint.service.test.ts`: 28 tests (complaint creation, rollback, tracking number collision retries, citizen FK handling).
+  * `tests/unit/auth.service.test.ts`: 13 tests (registration, login, profile, middleware).
+  * `tests/unit/token.service.test.ts`: 8 tests (hashing, JWT, expiration, production transaction safety).
+  * `tests/integration/auth.test.ts`: 15 tests (HTTP API authentication lifecycle with mocked models).
+  * `tests/integration/complaint.test.ts`: 23 tests (multipart complaint intake API).
+
+* **Real MongoDB Integration Tests** (`tests/integration/auth.mongo.test.ts`):
+  * 11 tests running against live MongoDB replica set `rs0` on an isolated test database (`civicfix_test_integration`).
+  * Validates atomic multi-document transactions, simultaneous write-conflict concurrency safety, token reuse detection, native MongoDB 11000 duplicate constraints, password `select: false` behavior, and audit log redaction.
+
+#### Running Tests Locally
 ```bash
-# Run full Vitest suite
+# Ensure MongoDB replica set is running
+docker compose -f ../../infrastructure/docker-compose.yml up -d
+
+# Run all test suites
 npm test
+
+# Run only the real MongoDB integration suite
+npm test -- tests/integration/auth.mongo.test.ts
 
 # Run tests with coverage
 npm run test:coverage
+```
+
+#### Running Tests in CI
+In continuous integration pipelines, ensure a single-node replica set is initialized before running tests:
+```bash
+# Example GitHub Actions step
+docker compose -f infrastructure/docker-compose.yml up -d
+npm test --prefix apps/backend
 ```
 
 ## Seeded Development Accounts

@@ -40,8 +40,16 @@ export class ForbiddenError extends AppError {
 }
 
 export class ValidationError extends AppError {
-  constructor(message = 'Invalid request data', details: unknown[] = []) {
-    super(message, 400, 'VALIDATION_ERROR', details);
+  constructor(
+    message = 'Invalid request data',
+    detailsOrCode?: unknown[] | string,
+    code = 'VALIDATION_ERROR'
+  ) {
+    if (typeof detailsOrCode === 'string') {
+      super(message, 400, detailsOrCode, []);
+    } else {
+      super(message, 400, code, detailsOrCode ?? []);
+    }
   }
 }
 
@@ -54,5 +62,11 @@ export class ConflictError extends AppError {
 export class BadGatewayError extends AppError {
   constructor(message = 'External service communication failed', code = 'BAD_GATEWAY') {
     super(message, 502, code);
+  }
+}
+
+export class InternalServerError extends AppError {
+  constructor(message = 'An unexpected internal server error occurred', code = 'INTERNAL_SERVER_ERROR') {
+    super(message, 500, code);
   }
 }

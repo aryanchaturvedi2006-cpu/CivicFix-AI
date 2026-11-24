@@ -11,6 +11,10 @@ const envSchema = z.object({
   CORS_ORIGIN: z.string().default('http://localhost:3000'),
 
   // Database
+  MONGODB_URI: z
+    .string()
+    .min(1, 'MONGODB_URI is required')
+    .default('mongodb://localhost:27017/civicfix_db?replicaSet=rs0&directConnection=true'),
   DATABASE_URL: z.string().min(1, 'DATABASE_URL is required'),
 
   // Authentication & Security

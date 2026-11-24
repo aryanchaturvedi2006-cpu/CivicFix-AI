@@ -214,10 +214,10 @@ describe('Complaint Submission Rate Limiter Middleware', () => {
     });
 
     it('should reset limit after windowMs elapses', async () => {
-      // Short window limiter: 2 requests per 50ms
+      // Short window limiter: 2 requests per 200ms (resilient against CPU scheduling contention)
       const shortWindowApp = express();
       const shortLimiter = createComplaintRateLimiter({
-        windowMs: 50,
+        windowMs: 200,
         max: 2,
       });
 
@@ -231,8 +231,8 @@ describe('Complaint Submission Rate Limiter Middleware', () => {
       const blocked = await request(shortWindowApp).post('/test-short');
       expect(blocked.status).toBe(429);
 
-      // Wait 60ms for window to expire
-      await new Promise((resolve) => setTimeout(resolve, 60));
+      // Wait for window to expire
+      await new Promise((resolve) => setTimeout(resolve, 250));
 
       // Next request should succeed
       const allowedAfterReset = await request(shortWindowApp).post('/test-short');

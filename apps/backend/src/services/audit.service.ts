@@ -1,4 +1,5 @@
-import { prisma } from '../config/prisma.js';
+import mongoose from 'mongoose';
+import { AuditLogModel } from '../models/index.js';
 import { logger } from '../utils/logger.util.js';
 
 export interface AuditLogParams {
@@ -14,11 +15,11 @@ export interface AuditLogParams {
 
 const REDACTED_KEYS = new Set([
   'password',
-  'passwordHash',
+  'passwordhash',
   'token',
-  'accessToken',
-  'refreshToken',
-  'tokenHash',
+  'accesstoken',
+  'refreshtoken',
+  'tokenhash',
   'secret',
   'authorization',
 ]);
@@ -49,18 +50,20 @@ export class AuditService {
       const sanitizedOld = sanitizeValues(params.oldValues);
       const sanitizedNew = sanitizeValues(params.newValues);
 
-      await prisma.auditLog.create({
-        data: {
-          userId: params.userId,
-          action: params.action,
-          entity: params.entity,
-          entityId: params.entityId,
-          // Cast to any to satisfy Prisma InputJsonValue
-          oldValues: sanitizedOld as any,
-          newValues: sanitizedNew as any,
-          ipAddress: params.ipAddress,
-          userAgent: params.userAgent,
-        },
+      const parsedUserId =
+        params.userId && mongoose.Types.ObjectId.isValid(params.userId)
+          ? new mongoose.Types.ObjectId(params.userId)
+          : null;
+
+      await AuditLogModel.create({
+        userId: parsedUserId,
+        action: params.action,
+        entity: params.entity,
+        entityId: String(params.entityId),
+        oldValues: sanitizedOld,
+        newValues: sanitizedNew,
+        ipAddress: params.ipAddress ?? null,
+        userAgent: params.userAgent ?? null,
       });
 
       logger.info(`Audit Log: [${params.action}] on ${params.entity}:${params.entityId}`, {

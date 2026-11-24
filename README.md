@@ -19,7 +19,7 @@ CivicFix-AI/
 ## Quick Start (Backend)
 
 ```bash
-# 1. Start PostgreSQL
+# 1. Start Database Services (MongoDB Replica Set & PostgreSQL)
 docker compose -f infrastructure/docker-compose.yml up -d
 
 # 2. Navigate to backend

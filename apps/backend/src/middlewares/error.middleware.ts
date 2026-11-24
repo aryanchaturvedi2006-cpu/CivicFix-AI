@@ -53,21 +53,36 @@ export function errorHandler(
     return;
   }
 
-  // 4. Prisma Specific Error handling (P2002: unique constraint, P2025: record not found)
+  // 4. Database Specific Error handling (MongoDB 11000, Prisma P2002, Prisma P2025)
   if (err && typeof err === 'object' && 'code' in err) {
-    const prismaCode = (err as { code: string }).code;
-    if (prismaCode === 'P2002') {
+    const errorCode = (err as { code: unknown }).code;
+    if (errorCode === 11000) {
+      const keyPattern = (err as { keyPattern?: Record<string, unknown> }).keyPattern;
+      const fields = keyPattern ? Object.keys(keyPattern).join(', ') : 'field';
+      logger.warn(`MongoDB unique constraint failure on [${fields}]`, reqContext);
+      sendError(res, `A record with this ${fields} already exists`, 409, 'DUPLICATE_RESOURCE');
+      return;
+    }
+    if (errorCode === 'P2002') {
       const meta = (err as { meta?: { target?: string[] } }).meta;
       const fields = meta?.target ? meta.target.join(', ') : 'field';
       logger.warn(`Prisma unique constraint failure on [${fields}]`, reqContext);
       sendError(res, `A record with this ${fields} already exists`, 409, 'DUPLICATE_RESOURCE');
       return;
     }
-    if (prismaCode === 'P2025') {
+    if (errorCode === 'P2025') {
       logger.warn(`Prisma record not found`, reqContext);
       sendError(res, 'The requested database record does not exist', 404, 'RECORD_NOT_FOUND');
       return;
     }
+  }
+
+  // 5. Mongoose CastError (e.g. invalid ObjectId in query parameters)
+  if (err && typeof err === 'object' && (err as { name?: string }).name === 'CastError') {
+    const castError = err as { path?: string; value?: unknown };
+    logger.warn(`Mongoose CastError on [${castError.path}]`, reqContext);
+    sendError(res, `Invalid format for identifier '${castError.path}'`, 400, 'INVALID_IDENTIFIER');
+    return;
   }
 
   // 5. Unhandled / Unexpected Errors

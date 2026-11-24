@@ -1,48 +1,78 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import request from 'supertest';
 import bcrypt from 'bcrypt';
+import mongoose from 'mongoose';
 import { createApp } from '../../src/app.js';
-import { prisma } from '../../src/config/prisma.js';
+import { UserModel, RefreshTokenModel, AuditLogModel } from '../../src/models/index.js';
 import { Role } from '../../src/constants/roles.js';
 import { TokenService } from '../../src/services/token.service.js';
 
-// Mock Prisma
-vi.mock('../../src/config/prisma.js', () => {
+// Helper to create chainable mock queries supporting .select(), .populate(), and direct await
+function createMockQuery(resolvedValue: any) {
+  const query: any = {
+    _resolvedValue: resolvedValue,
+    select: vi.fn().mockImplementation(() => query),
+    populate: vi.fn().mockImplementation(() => query),
+    exec: vi.fn().mockResolvedValue(resolvedValue),
+    then(resolve: any, reject: any) {
+      return Promise.resolve(resolvedValue).then(resolve, reject);
+    },
+    catch(reject: any) {
+      return Promise.resolve(resolvedValue).catch(reject);
+    },
+  };
+  return query;
+}
+
+// Mock Mongoose Models
+vi.mock('../../src/models/index.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/models/index.js')>();
   return {
-    prisma: {
-      user: {
-        findUnique: vi.fn(),
-        create: vi.fn(),
-      },
-      refreshToken: {
-        create: vi.fn(),
-        findUnique: vi.fn(),
-        update: vi.fn(),
-        updateMany: vi.fn(),
-      },
-      auditLog: {
-        create: vi.fn(),
-      },
-      $transaction: vi.fn(),
+    ...actual,
+    UserModel: {
+      ...actual.UserModel,
+      findOne: vi.fn(),
+      findById: vi.fn(),
+      create: vi.fn(),
+    },
+    RefreshTokenModel: {
+      ...actual.RefreshTokenModel,
+      findOne: vi.fn(),
+      create: vi.fn(),
+      updateOne: vi.fn(),
+      updateMany: vi.fn(),
+    },
+    AuditLogModel: {
+      ...actual.AuditLogModel,
+      create: vi.fn(),
     },
   };
 });
 
-describe('Authentication Flow Integration Tests', () => {
+describe('Authentication Flow Integration Tests (Mongoose M2)', () => {
   const app = createApp();
+
+  const mockSession = {
+    startTransaction: vi.fn(),
+    commitTransaction: vi.fn().mockResolvedValue(undefined),
+    abortTransaction: vi.fn().mockResolvedValue(undefined),
+    endSession: vi.fn().mockResolvedValue(undefined),
+  };
 
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.spyOn(mongoose, 'startSession').mockResolvedValue(mockSession as any);
   });
 
   describe('POST /api/v1/auth/register', () => {
     it('should register a new citizen successfully and return tokens', async () => {
       // Mock no existing email or phone
-      (prisma.user.findUnique as any).mockResolvedValue(null);
+      (UserModel.findOne as any).mockReturnValue(createMockQuery(null));
 
       // Mock user creation
       const mockCreatedUser = {
-        id: 'usr-1111-2222-3333',
+        _id: new mongoose.Types.ObjectId('507f1f77bcf86cd799439011'),
+        id: '507f1f77bcf86cd799439011',
         email: 'newcitizen@example.com',
         fullName: 'New Citizen',
         phone: '+919876543210',
@@ -51,9 +81,9 @@ describe('Authentication Flow Integration Tests', () => {
         departmentId: null,
         createdAt: new Date(),
       };
-      (prisma.user.create as any).mockResolvedValue(mockCreatedUser);
-      (prisma.refreshToken.create as any).mockResolvedValue({});
-      (prisma.auditLog.create as any).mockResolvedValue({});
+      (UserModel.create as any).mockResolvedValue(mockCreatedUser);
+      (RefreshTokenModel.create as any).mockResolvedValue({});
+      (AuditLogModel.create as any).mockResolvedValue({});
 
       const res = await request(app)
         .post('/api/v1/auth/register')
@@ -74,10 +104,12 @@ describe('Authentication Flow Integration Tests', () => {
     });
 
     it('should return 409 Conflict if email is already in use', async () => {
-      (prisma.user.findUnique as any).mockResolvedValueOnce({
-        id: 'existing-id',
-        email: 'citizen@example.com',
-      });
+      (UserModel.findOne as any).mockReturnValueOnce(
+        createMockQuery({
+          _id: new mongoose.Types.ObjectId(),
+          email: 'citizen@example.com',
+        })
+      );
 
       const res = await request(app)
         .post('/api/v1/auth/register')
@@ -94,12 +126,14 @@ describe('Authentication Flow Integration Tests', () => {
 
     it('should return 409 Conflict if phone number is already in use', async () => {
       // First check (email) returns null, second check (phone) returns existing user
-      (prisma.user.findUnique as any)
-        .mockResolvedValueOnce(null)
-        .mockResolvedValueOnce({
-          id: 'existing-phone-id',
-          phone: '+919876543210',
-        });
+      (UserModel.findOne as any)
+        .mockReturnValueOnce(createMockQuery(null))
+        .mockReturnValueOnce(
+          createMockQuery({
+            _id: new mongoose.Types.ObjectId(),
+            phone: '+919876543210',
+          })
+        );
 
       const res = await request(app)
         .post('/api/v1/auth/register')
@@ -133,22 +167,25 @@ describe('Authentication Flow Integration Tests', () => {
   describe('POST /api/v1/auth/login', () => {
     it('should authenticate user and return session tokens', async () => {
       const passwordHash = await bcrypt.hash('CorrectPassword123', 10);
+      const userId = new mongoose.Types.ObjectId('507f1f77bcf86cd799439012');
+      const deptId = new mongoose.Types.ObjectId('507f1f77bcf86cd799439099');
+
       const mockUser = {
-        id: 'usr-4444-5555',
+        _id: userId,
+        id: userId.toString(),
         email: 'officer@civicfix.gov',
         passwordHash,
         fullName: 'Officer John',
         phone: null,
         role: Role.AUTHORITY,
-        departmentId: 'dept-1',
-        department: { id: 'dept-1', name: 'Roads', code: 'ROADS' },
+        departmentId: { _id: deptId, name: 'Roads', code: 'ROADS' },
         isActive: true,
         createdAt: new Date(),
       };
 
-      (prisma.user.findUnique as any).mockResolvedValue(mockUser);
-      (prisma.refreshToken.create as any).mockResolvedValue({});
-      (prisma.auditLog.create as any).mockResolvedValue({});
+      (UserModel.findOne as any).mockReturnValue(createMockQuery(mockUser));
+      (RefreshTokenModel.create as any).mockResolvedValue({});
+      (AuditLogModel.create as any).mockResolvedValue({});
 
       const res = await request(app)
         .post('/api/v1/auth/login')
@@ -165,15 +202,17 @@ describe('Authentication Flow Integration Tests', () => {
 
     it('should reject invalid password with 401 INVALID_CREDENTIALS', async () => {
       const passwordHash = await bcrypt.hash('CorrectPassword123', 10);
+      const userId = new mongoose.Types.ObjectId('507f1f77bcf86cd799439012');
       const mockUser = {
-        id: 'usr-4444-5555',
+        _id: userId,
+        id: userId.toString(),
         email: 'officer@civicfix.gov',
         passwordHash,
         isActive: true,
       };
 
-      (prisma.user.findUnique as any).mockResolvedValue(mockUser);
-      (prisma.auditLog.create as any).mockResolvedValue({});
+      (UserModel.findOne as any).mockReturnValue(createMockQuery(mockUser));
+      (AuditLogModel.create as any).mockResolvedValue({});
 
       const res = await request(app)
         .post('/api/v1/auth/login')
@@ -189,14 +228,16 @@ describe('Authentication Flow Integration Tests', () => {
 
     it('should reject deactivated user with 401 ACCOUNT_DEACTIVATED', async () => {
       const passwordHash = await bcrypt.hash('CorrectPassword123', 10);
+      const userId = new mongoose.Types.ObjectId('507f1f77bcf86cd799439013');
       const mockInactiveUser = {
-        id: 'usr-inactive',
+        _id: userId,
+        id: userId.toString(),
         email: 'deactivated@civicfix.gov',
         passwordHash,
         isActive: false, // Deactivated account
       };
 
-      (prisma.user.findUnique as any).mockResolvedValue(mockInactiveUser);
+      (UserModel.findOne as any).mockReturnValue(createMockQuery(mockInactiveUser));
 
       const res = await request(app)
         .post('/api/v1/auth/login')
@@ -219,14 +260,19 @@ describe('Authentication Flow Integration Tests', () => {
       const futureDate = new Date();
       futureDate.setDate(futureDate.getDate() + 5);
 
-      const mockSession = {
-        id: 'session-123',
+      const userId = new mongoose.Types.ObjectId('507f1f77bcf86cd799439014');
+      const sessionId = new mongoose.Types.ObjectId('507f1f77bcf86cd799439015');
+
+      const mockSessionDoc = {
+        _id: sessionId,
+        id: sessionId.toString(),
         tokenHash,
         expiresAt: futureDate,
         revokedAt: null,
         replacedByTokenHash: null,
-        user: {
-          id: 'usr-1',
+        userId: {
+          _id: userId,
+          id: userId.toString(),
           email: 'citizen@example.com',
           role: Role.CITIZEN,
           fullName: 'Jane Citizen',
@@ -235,8 +281,9 @@ describe('Authentication Flow Integration Tests', () => {
         },
       };
 
-      (prisma.refreshToken.findUnique as any).mockResolvedValue(mockSession);
-      (prisma.$transaction as any).mockResolvedValue([{}, {}]);
+      (RefreshTokenModel.findOne as any).mockReturnValue(createMockQuery(mockSessionDoc));
+      (RefreshTokenModel.updateOne as any).mockResolvedValue({ modifiedCount: 1 });
+      (RefreshTokenModel.create as any).mockResolvedValue([{}]);
 
       const res = await request(app)
         .post('/api/v1/auth/refresh')
@@ -246,28 +293,33 @@ describe('Authentication Flow Integration Tests', () => {
       expect(res.body.success).toBe(true);
       expect(res.body.data.accessToken).toBeDefined();
       expect(res.body.data.refreshToken).toBeDefined();
-      expect(prisma.$transaction).toHaveBeenCalled();
+      expect(mockSession.commitTransaction).toHaveBeenCalled();
     });
 
     it('should detect token reuse and revoke all sessions when a replaced token is replayed', async () => {
       const compromisedToken = 'stolen-already-used-token';
       const tokenHash = TokenService.hashToken(compromisedToken);
 
+      const userId = new mongoose.Types.ObjectId('507f1f77bcf86cd799439016');
+      const sessionId = new mongoose.Types.ObjectId('507f1f77bcf86cd799439017');
+
       const mockCompromisedSession = {
-        id: 'session-old',
+        _id: sessionId,
+        id: sessionId.toString(),
         tokenHash,
         expiresAt: new Date(Date.now() + 100000),
         revokedAt: new Date(), // Already revoked!
         replacedByTokenHash: 'newer-token-hash', // Already replaced!
-        user: {
-          id: 'victim-user-1',
+        userId: {
+          _id: userId,
+          id: userId.toString(),
           isActive: true,
         },
       };
 
-      (prisma.refreshToken.findUnique as any).mockResolvedValue(mockCompromisedSession);
-      (prisma.refreshToken.updateMany as any).mockResolvedValue({ count: 3 });
-      (prisma.auditLog.create as any).mockResolvedValue({});
+      (RefreshTokenModel.findOne as any).mockReturnValue(createMockQuery(mockCompromisedSession));
+      (RefreshTokenModel.updateMany as any).mockResolvedValue({ modifiedCount: 3 });
+      (AuditLogModel.create as any).mockResolvedValue({});
 
       const res = await request(app)
         .post('/api/v1/auth/refresh')
@@ -277,24 +329,24 @@ describe('Authentication Flow Integration Tests', () => {
       expect(res.body.success).toBe(false);
       expect(res.body.error.code).toBe('TOKEN_REUSE_DETECTED');
       // Verify that all active tokens for that user were invalidated
-      expect(prisma.refreshToken.updateMany).toHaveBeenCalledWith({
-        where: {
-          userId: 'victim-user-1',
+      expect(RefreshTokenModel.updateMany).toHaveBeenCalledWith(
+        {
+          userId,
           revokedAt: null,
         },
-        data: {
-          revokedAt: expect.any(Date),
-        },
-      });
+        {
+          $set: { revokedAt: expect.any(Date) },
+        }
+      );
       // Verify persistent security audit log was written
-      expect(prisma.auditLog.create).toHaveBeenCalledWith({
-        data: expect.objectContaining({
-          userId: 'victim-user-1',
+      expect(AuditLogModel.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          userId,
           action: 'REFRESH_TOKEN_REUSE_DETECTED',
           entity: 'RefreshToken',
-          entityId: 'session-old',
-        }),
-      });
+          entityId: sessionId.toString(),
+        })
+      );
     });
 
     it('should reject expired refresh token with 401 REFRESH_TOKEN_EXPIRED', async () => {
@@ -302,22 +354,27 @@ describe('Authentication Flow Integration Tests', () => {
       const tokenHash = TokenService.hashToken(expiredToken);
 
       const pastDate = new Date();
-      pastDate.setDate(pastDate.getDate() - 2); // 2 days in the past
+      pastDate.setDate(pastDate.getDate() - 2); // 2 days in past
+
+      const userId = new mongoose.Types.ObjectId('507f1f77bcf86cd799439018');
+      const sessionId = new mongoose.Types.ObjectId('507f1f77bcf86cd799439019');
 
       const mockExpiredSession = {
-        id: 'session-expired',
+        _id: sessionId,
+        id: sessionId.toString(),
         tokenHash,
         expiresAt: pastDate,
         revokedAt: null,
         replacedByTokenHash: null,
-        user: {
-          id: 'usr-1',
+        userId: {
+          _id: userId,
+          id: userId.toString(),
           isActive: true,
         },
       };
 
-      (prisma.refreshToken.findUnique as any).mockResolvedValue(mockExpiredSession);
-      (prisma.refreshToken.update as any).mockResolvedValue({});
+      (RefreshTokenModel.findOne as any).mockReturnValue(createMockQuery(mockExpiredSession));
+      (RefreshTokenModel.updateOne as any).mockResolvedValue({ modifiedCount: 1 });
 
       const res = await request(app)
         .post('/api/v1/auth/refresh')
@@ -327,10 +384,10 @@ describe('Authentication Flow Integration Tests', () => {
       expect(res.body.success).toBe(false);
       expect(res.body.error.code).toBe('REFRESH_TOKEN_EXPIRED');
       // Verify expired session is marked revoked
-      expect(prisma.refreshToken.update).toHaveBeenCalledWith({
-        where: { id: 'session-expired' },
-        data: { revokedAt: expect.any(Date) },
-      });
+      expect(RefreshTokenModel.updateOne).toHaveBeenCalledWith(
+        { _id: sessionId },
+        { $set: { revokedAt: expect.any(Date) } }
+      );
     });
 
     it('should reject refresh when user account is deactivated with 401 ACCOUNT_INACTIVE', async () => {
@@ -340,20 +397,25 @@ describe('Authentication Flow Integration Tests', () => {
       const futureDate = new Date();
       futureDate.setDate(futureDate.getDate() + 5);
 
+      const userId = new mongoose.Types.ObjectId('507f1f77bcf86cd799439020');
+      const sessionId = new mongoose.Types.ObjectId('507f1f77bcf86cd799439021');
+
       const mockInactiveUserSession = {
-        id: 'session-valid',
+        _id: sessionId,
+        id: sessionId.toString(),
         tokenHash,
         expiresAt: futureDate,
         revokedAt: null,
         replacedByTokenHash: null,
-        user: {
-          id: 'usr-inactive',
+        userId: {
+          _id: userId,
+          id: userId.toString(),
           email: 'deactivated@civicfix.gov',
           isActive: false, // Inactive user
         },
       };
 
-      (prisma.refreshToken.findUnique as any).mockResolvedValue(mockInactiveUserSession);
+      (RefreshTokenModel.findOne as any).mockReturnValue(createMockQuery(mockInactiveUserSession));
 
       const res = await request(app)
         .post('/api/v1/auth/refresh')
@@ -370,16 +432,20 @@ describe('Authentication Flow Integration Tests', () => {
       const rawToken = 'logout-refresh-token';
       const tokenHash = TokenService.hashToken(rawToken);
 
+      const userId = new mongoose.Types.ObjectId('507f1f77bcf86cd799439022');
+      const sessionId = new mongoose.Types.ObjectId('507f1f77bcf86cd799439023');
+
       const mockActiveSession = {
-        id: 'session-to-logout',
-        userId: 'usr-logout-target',
+        _id: sessionId,
+        id: sessionId.toString(),
+        userId,
         tokenHash,
         revokedAt: null,
       };
 
-      (prisma.refreshToken.findUnique as any).mockResolvedValue(mockActiveSession);
-      (prisma.refreshToken.update as any).mockResolvedValue({});
-      (prisma.auditLog.create as any).mockResolvedValue({});
+      (RefreshTokenModel.findOne as any).mockResolvedValue(mockActiveSession);
+      (RefreshTokenModel.updateOne as any).mockResolvedValue({ modifiedCount: 1 });
+      (AuditLogModel.create as any).mockResolvedValue({});
 
       const res = await request(app)
         .post('/api/v1/auth/logout')
@@ -390,24 +456,24 @@ describe('Authentication Flow Integration Tests', () => {
       expect(res.body.data.message).toBe('Logged out successfully');
 
       // Verify token was marked revoked
-      expect(prisma.refreshToken.update).toHaveBeenCalledWith({
-        where: { id: 'session-to-logout' },
-        data: { revokedAt: expect.any(Date) },
-      });
+      expect(RefreshTokenModel.updateOne).toHaveBeenCalledWith(
+        { _id: sessionId },
+        { $set: { revokedAt: expect.any(Date) } }
+      );
 
       // Verify USER_LOGOUT was persisted in audit log with actual userId
-      expect(prisma.auditLog.create).toHaveBeenCalledWith({
-        data: expect.objectContaining({
-          userId: 'usr-logout-target',
+      expect(AuditLogModel.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          userId,
           action: 'USER_LOGOUT',
           entity: 'RefreshToken',
-          entityId: 'session-to-logout',
-        }),
-      });
+          entityId: sessionId.toString(),
+        })
+      );
     });
 
     it('should handle nonexistent or already revoked refresh token during logout gracefully', async () => {
-      (prisma.refreshToken.findUnique as any).mockResolvedValue(null);
+      (RefreshTokenModel.findOne as any).mockResolvedValue(null);
 
       const res = await request(app)
         .post('/api/v1/auth/logout')
@@ -416,31 +482,36 @@ describe('Authentication Flow Integration Tests', () => {
       expect(res.status).toBe(200);
       expect(res.body.success).toBe(true);
       expect(res.body.data.message).toBe('Logged out successfully');
-      expect(prisma.refreshToken.update).not.toHaveBeenCalled();
+      expect(RefreshTokenModel.updateOne).not.toHaveBeenCalled();
     });
   });
 
   describe('GET /api/v1/auth/me', () => {
     it('should return profile when authenticated with valid Bearer token', async () => {
+      const userId = new mongoose.Types.ObjectId('507f1f77bcf86cd799439024');
+      const deptId = new mongoose.Types.ObjectId('507f1f77bcf86cd799439099');
+
       const validPayload = {
-        sub: 'usr-current',
+        sub: userId.toString(),
         email: 'officer@civicfix.gov',
         role: Role.AUTHORITY,
         fullName: 'Officer John',
-        departmentId: 'dept-1',
+        departmentId: deptId.toString(),
       };
       const token = TokenService.generateAccessToken(validPayload);
 
-      (prisma.user.findUnique as any).mockResolvedValue({
-        id: 'usr-current',
-        email: 'officer@civicfix.gov',
-        fullName: 'Officer John',
-        phone: null,
-        role: Role.AUTHORITY,
-        departmentId: 'dept-1',
-        department: { id: 'dept-1', name: 'Roads', code: 'ROADS' },
-        createdAt: new Date(),
-      });
+      (UserModel.findById as any).mockReturnValue(
+        createMockQuery({
+          _id: userId,
+          id: userId.toString(),
+          email: 'officer@civicfix.gov',
+          fullName: 'Officer John',
+          phone: null,
+          role: Role.AUTHORITY,
+          departmentId: { _id: deptId, name: 'Roads', code: 'ROADS' },
+          createdAt: new Date(),
+        })
+      );
 
       const res = await request(app)
         .get('/api/v1/auth/me')

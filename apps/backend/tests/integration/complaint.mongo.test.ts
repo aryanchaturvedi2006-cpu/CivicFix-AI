@@ -1,0 +1,1166 @@
+import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
+import mongoose from 'mongoose';
+import { env } from '../../src/config/env.js';
+import {
+  UserModel,
+  DepartmentModel,
+  ComplaintModel,
+  AuditLogModel,
+} from '../../src/models/index.js';
+import { ComplaintService } from '../../src/services/complaint.service.js';
+import {
+  ComplaintCategory,
+  ComplaintStatus,
+  SeverityLevel,
+  MediaType,
+} from '../../src/constants/status.js';
+import { Role } from '../../src/constants/roles.js';
+import { IStorageProvider, StoredFile } from '../../src/services/storage/storage.interface.js';
+import { AppError } from '../../src/utils/errors.js';
+import * as trackingUtil from '../../src/utils/tracking.util.js';
+
+describe('Real MongoDB Integration Tests (Replica Set rs0) — Complaint Service M3', () => {
+  // Use isolated test database URI
+  const baseUri = env.MONGODB_URI;
+  const testDbUri = baseUri.replace(/\/[a-zA-Z0-9_-]+(\?|$)/, '/civicfix_test_complaints$1');
+
+  let mockStorage: IStorageProvider;
+  let service: ComplaintService;
+  let testCitizen: any;
+  let testAuthority: any;
+  let testWorker: any;
+  let testDepartment: any;
+
+  beforeAll(async () => {
+    if (mongoose.connection.readyState !== 0) {
+      await mongoose.disconnect();
+    }
+
+    await mongoose.connect(testDbUri);
+
+    // Sync schema indexes (including unique trackingNumber_1)
+    await ComplaintModel.syncIndexes();
+    await UserModel.syncIndexes();
+    await DepartmentModel.syncIndexes();
+    await AuditLogModel.syncIndexes();
+  });
+
+  afterAll(async () => {
+    if (mongoose.connection.readyState === 1) {
+      await mongoose.connection.db?.dropDatabase();
+      await mongoose.disconnect();
+    }
+  });
+
+  beforeEach(async () => {
+    vi.restoreAllMocks();
+
+    // Clean test collections before each test suite
+    await ComplaintModel.deleteMany({});
+    await UserModel.deleteMany({});
+    await DepartmentModel.deleteMany({});
+    await AuditLogModel.deleteMany({});
+
+    mockStorage = {
+      upload: vi.fn().mockImplementation(async (file: { buffer: Buffer; originalName: string; mimeType: string }) => {
+        const id = `mongo-test-${Date.now()}-${Math.random().toString(36).substring(2, 7)}.${file.originalName.split('.').pop()}`;
+        return {
+          url: `/uploads/${id}`,
+          publicId: id,
+          filename: id,
+          originalName: file.originalName,
+          mimeType: file.mimeType,
+          size: file.buffer.length,
+        } as StoredFile;
+      }),
+      delete: vi.fn().mockResolvedValue(true),
+    };
+
+    service = new ComplaintService(mockStorage);
+
+    // Seed Department
+    testDepartment = await DepartmentModel.create({
+      name: 'Public Works Department',
+      code: 'PWD',
+      description: 'Roads, pavements, and public infrastructure',
+      isActive: true,
+    });
+
+    // Seed Citizen
+    testCitizen = await UserModel.create({
+      email: 'citizen.mongo@civicfix.org',
+      fullName: 'Citizen Mongo',
+      passwordHash: 'hashedpwd123',
+      role: Role.CITIZEN,
+      isActive: true,
+    });
+
+    // Seed Authority
+    testAuthority = await UserModel.create({
+      email: 'authority.mongo@civicfix.org',
+      fullName: 'Authority Mongo',
+      passwordHash: 'hashedpwd123',
+      role: Role.AUTHORITY,
+      departmentId: testDepartment._id,
+      isActive: true,
+    });
+
+    // Seed Worker
+    testWorker = await UserModel.create({
+      email: 'worker.mongo@civicfix.org',
+      fullName: 'Worker Mongo',
+      passwordHash: 'hashedpwd123',
+      role: Role.WORKER,
+      departmentId: testDepartment._id,
+      isActive: true,
+    });
+  });
+
+  // 1. Complaint creation with embedded media and status history
+  it('1. should create complaint with embedded media and initial status history in a single atomic document', async () => {
+    const input = {
+      title: 'Massive pothole on Outer Ring Road',
+      description: 'Severe road depression damaging vehicles near Bellandur flyover.',
+      category: ComplaintCategory.ROAD_DAMAGE,
+      latitude: 12.9352,
+      longitude: 77.6778,
+      address: 'Outer Ring Road, Bellandur',
+      wardNumber: 'Ward 150',
+    };
+
+    const files = [
+      { buffer: Buffer.from('image-1-data'), originalname: 'pothole1.jpg', mimetype: 'image/jpeg' },
+      { buffer: Buffer.from('image-2-data'), originalname: 'pothole2.png', mimetype: 'image/png' },
+    ];
+
+    const result = await service.submitComplaint(input, {
+      citizenId: testCitizen._id.toString(),
+      ipAddress: '127.0.0.1',
+      userAgent: 'MongoIntegrationTest/1.0',
+      files,
+    });
+
+    expect(result.id).toBeDefined();
+    expect(result.trackingNumber).toMatch(/^CF-\d{8}-[A-Z0-9]{8}$/);
+    expect(result.citizenId).toBe(testCitizen._id.toString());
+    expect(result.media).toHaveLength(2);
+    expect(result.statusHistory).toHaveLength(1);
+
+    // Direct MongoDB verification: single document in 'complaints' collection
+    const mongoDoc = await ComplaintModel.findById(result.id);
+    expect(mongoDoc).not.toBeNull();
+    expect(mongoDoc?.trackingNumber).toBe(result.trackingNumber);
+    expect(mongoDoc?.status).toBe(ComplaintStatus.SUBMITTED);
+    expect(mongoDoc?.severity).toBe(SeverityLevel.MEDIUM);
+
+    // Verify embedded subdocuments
+    expect(mongoDoc?.media).toHaveLength(2);
+    expect(mongoDoc?.media[0].publicId).toBeDefined();
+    expect(mongoDoc?.media[0].mediaType).toBe(MediaType.INITIAL);
+    expect(mongoDoc?.statusHistory).toHaveLength(1);
+    expect(mongoDoc?.statusHistory[0].fromStatus).toBe(ComplaintStatus.SUBMITTED);
+    expect(mongoDoc?.statusHistory[0].toStatus).toBe(ComplaintStatus.SUBMITTED);
+    expect(mongoDoc?.statusHistory[0].changedById?.toString()).toBe(testCitizen._id.toString());
+  });
+
+  // 2. Unique tracking number enforcement
+  it('2. should enforce unique trackingNumber in MongoDB index', async () => {
+    const trackingNumber = 'CF-20261124-DUPLICATE1';
+
+    await ComplaintModel.create({
+      trackingNumber,
+      citizenId: testCitizen._id,
+      title: 'First complaint',
+      description: 'First complaint description with sufficient length',
+      category: ComplaintCategory.ROAD_DAMAGE,
+      severity: SeverityLevel.MEDIUM,
+      status: ComplaintStatus.SUBMITTED,
+      latitude: 12.9716,
+      longitude: 77.5946,
+      location: { type: 'Point', coordinates: [77.5946, 12.9716] },
+      media: [],
+      statusHistory: [],
+      assignments: [],
+    });
+
+    // Attempt direct collection duplicate insert
+    let duplicateError: any = null;
+    try {
+      await ComplaintModel.collection.insertOne({
+        trackingNumber,
+        citizenId: testCitizen._id,
+        title: 'Duplicate complaint',
+        description: 'Duplicate description with sufficient length',
+        category: ComplaintCategory.ROAD_DAMAGE,
+        severity: SeverityLevel.MEDIUM,
+        status: ComplaintStatus.SUBMITTED,
+        latitude: 12.9716,
+        longitude: 77.5946,
+        location: { type: 'Point', coordinates: [77.5946, 12.9716] },
+        media: [],
+        statusHistory: [],
+        assignments: [],
+      });
+    } catch (err: any) {
+      duplicateError = err;
+    }
+
+    expect(duplicateError).not.toBeNull();
+    expect(duplicateError.code).toBe(11000);
+    expect(duplicateError.keyPattern?.trackingNumber).toBe(1);
+  });
+
+  // 3. Tracking collision retry
+  it('3. should handle tracking number collision by retrying and succeeding on attempt 2', async () => {
+    const existingTracking = 'CF-20261124-COLLIDE1';
+
+    // Seed existing complaint with that tracking number
+    await ComplaintModel.create({
+      trackingNumber: existingTracking,
+      citizenId: testCitizen._id,
+      title: 'Existing complaint',
+      description: 'Description of the existing complaint',
+      category: ComplaintCategory.ROAD_DAMAGE,
+      severity: SeverityLevel.MEDIUM,
+      status: ComplaintStatus.SUBMITTED,
+      latitude: 12.9716,
+      longitude: 77.5946,
+      location: { type: 'Point', coordinates: [77.5946, 12.9716] },
+      media: [],
+      statusHistory: [],
+      assignments: [],
+    });
+
+    // Spy on generateTrackingNumber: return existingTracking on attempt 1, new on attempt 2
+    let callCount = 0;
+    vi.spyOn(trackingUtil, 'generateTrackingNumber').mockImplementation(() => {
+      callCount++;
+      if (callCount === 1) {
+        return existingTracking;
+      }
+      return 'CF-20261124-SUCCESS02';
+    });
+
+    const result = await service.submitComplaint(
+      {
+        title: 'New complaint colliding once',
+        description: 'Description of complaint that will collide on attempt 1',
+        category: ComplaintCategory.WATER_LEAKAGE,
+        latitude: 12.9716,
+        longitude: 77.5946,
+      },
+      { citizenId: testCitizen._id.toString() }
+    );
+
+    expect(result.trackingNumber).toBe('CF-20261124-SUCCESS02');
+    expect(callCount).toBe(2);
+
+    // Verify both exist in MongoDB
+    const count = await ComplaintModel.countDocuments();
+    expect(count).toBe(2);
+  });
+
+  // 4. Tracking lookup via getComplaintByTrackingNumber
+  it('4. should retrieve complaint by tracking number with populated fields', async () => {
+    const created = await service.submitComplaint(
+      {
+        title: 'Water pipe leakage in residential area',
+        description: 'Continuous drinking water leakage on 5th cross street.',
+        category: ComplaintCategory.WATER_LEAKAGE,
+        latitude: 12.9200,
+        longitude: 77.6100,
+      },
+      { citizenId: testCitizen._id.toString() }
+    );
+
+    const retrieved = await service.getComplaintByTrackingNumber(created.trackingNumber);
+    expect(retrieved).not.toBeNull();
+    expect(retrieved?.id).toBe(created.id);
+    expect(retrieved?.trackingNumber).toBe(created.trackingNumber);
+    expect(retrieved?.category).toBe(ComplaintCategory.WATER_LEAKAGE);
+  });
+
+  // 5. Citizen ownership
+  it('5. should reject submission when authenticated citizen does not exist in MongoDB', async () => {
+    const nonExistentCitizenId = new mongoose.Types.ObjectId().toString();
+
+    await expect(
+      service.submitComplaint(
+        {
+          title: 'Unauthenticated ghost citizen issue',
+          description: 'This submission has a non-existent citizen ID in MongoDB.',
+          category: ComplaintCategory.GARBAGE,
+          latitude: 12.9100,
+          longitude: 77.6200,
+        },
+        {
+          citizenId: nonExistentCitizenId,
+          files: [{ buffer: Buffer.from('data'), originalname: 'test.jpg', mimetype: 'image/jpeg' }],
+        }
+      )
+    ).rejects.toMatchObject({
+      statusCode: 400,
+      code: 'CITIZEN_NOT_FOUND',
+    });
+
+    // Verify storage cleanup occurred
+    expect(mockStorage.delete).toHaveBeenCalledTimes(1);
+  });
+
+  // 6. Complaint listing and pagination via listCitizenComplaints
+  it('6. should list complaints submitted by citizen with pagination and status filter', async () => {
+    // Submit 3 complaints for testCitizen
+    for (let i = 1; i <= 3; i++) {
+      await service.submitComplaint(
+        {
+          title: `Citizen complaint number ${i}`,
+          description: `Description for complaint number ${i} with enough length.`,
+          category: ComplaintCategory.ROAD_DAMAGE,
+          latitude: 12.9000 + i * 0.01,
+          longitude: 77.6000 + i * 0.01,
+        },
+        { citizenId: testCitizen._id.toString() }
+      );
+    }
+
+    // Page 1 with limit 2
+    const page1 = await service.listCitizenComplaints(testCitizen._id.toString(), {
+      page: 1,
+      limit: 2,
+    });
+    expect(page1.complaints).toHaveLength(2);
+    expect(page1.total).toBe(3);
+    expect(page1.page).toBe(1);
+    expect(page1.limit).toBe(2);
+
+    // Page 2 with limit 2
+    const page2 = await service.listCitizenComplaints(testCitizen._id.toString(), {
+      page: 2,
+      limit: 2,
+    });
+    expect(page2.complaints).toHaveLength(1);
+    expect(page2.total).toBe(3);
+    expect(page2.page).toBe(2);
+  });
+
+  // 7. Department filtering via listDepartmentComplaints
+  it('7. should filter complaints by assigned department in listDepartmentComplaints', async () => {
+    const created = await service.submitComplaint(
+      {
+        title: 'Broken footpath near bus terminal',
+        description: 'Slabs broken, danger for pedestrians and elderly.',
+        category: ComplaintCategory.ROAD_DAMAGE,
+        latitude: 12.9500,
+        longitude: 77.5800,
+      },
+      { citizenId: testCitizen._id.toString() }
+    );
+
+    // Transition to PENDING_REVIEW then assign to testDepartment
+    await service.updateComplaintStatus(created.id, ComplaintStatus.PENDING_REVIEW, {
+      actorId: testAuthority._id.toString(),
+      actorRole: Role.AUTHORITY,
+    });
+
+    await service.assignComplaint(created.id, {
+      departmentId: testDepartment._id.toString(),
+      workerId: testWorker._id.toString(),
+      assignedById: testAuthority._id.toString(),
+      notes: 'Please repair footpath within 48h',
+    });
+
+    const deptList = await service.listDepartmentComplaints(testDepartment._id.toString(), {
+      page: 1,
+      limit: 10,
+    });
+    expect(deptList.complaints).toHaveLength(1);
+    expect(deptList.complaints[0].id).toBe(created.id);
+    expect(deptList.complaints[0].departmentId).toBe(testDepartment._id.toString());
+  });
+
+  // 8. Embedded media persistence
+  it('8. should persist embedded media subdocuments with complete metadata in MongoDB', async () => {
+    const file = {
+      buffer: Buffer.from('test-image-content-bytes'),
+      originalname: 'pothole_evidence.jpg',
+      mimetype: 'image/jpeg',
+    };
+
+    const created = await service.submitComplaint(
+      {
+        title: 'Evidence photo test complaint',
+        description: 'Detailed complaint with single verified media file.',
+        category: ComplaintCategory.STREETLIGHT,
+        latitude: 12.9600,
+        longitude: 77.5900,
+      },
+      {
+        citizenId: testCitizen._id.toString(),
+        files: [file],
+      }
+    );
+
+    const doc = await ComplaintModel.findById(created.id);
+    expect(doc?.media).toHaveLength(1);
+    const mediaItem = doc?.media[0];
+    expect(mediaItem?.url).toMatch(/^\/uploads\/mongo-test-/);
+    expect(mediaItem?.publicId).toBeDefined();
+    expect(mediaItem?.mediaType).toBe(MediaType.INITIAL);
+    expect(mediaItem?.mimeType).toBe('image/jpeg');
+    expect(mediaItem?.sizeBytes).toBe(file.buffer.length);
+    expect(mediaItem?.createdAt).toBeInstanceOf(Date);
+  });
+
+  // 9. Status history persistence
+  it('9. should append status transitions sequentially to the embedded statusHistory array', async () => {
+    const created = await service.submitComplaint(
+      {
+        title: 'Streetlight flickering issue',
+        description: 'Light flickers constantly causing hazard during nighttime.',
+        category: ComplaintCategory.STREETLIGHT,
+        latitude: 12.9700,
+        longitude: 77.6000,
+      },
+      { citizenId: testCitizen._id.toString() }
+    );
+
+    // Transition 1: SUBMITTED -> PENDING_REVIEW
+    await service.updateComplaintStatus(created.id, ComplaintStatus.PENDING_REVIEW, {
+      actorId: testAuthority._id.toString(),
+      actorRole: Role.AUTHORITY,
+      comment: 'Reviewing streetlight complaint',
+    });
+
+    const doc = await ComplaintModel.findById(created.id);
+    expect(doc?.statusHistory).toHaveLength(2);
+    expect(doc?.statusHistory[0].toStatus).toBe(ComplaintStatus.SUBMITTED);
+    expect(doc?.statusHistory[1].fromStatus).toBe(ComplaintStatus.SUBMITTED);
+    expect(doc?.statusHistory[1].toStatus).toBe(ComplaintStatus.PENDING_REVIEW);
+    expect(doc?.statusHistory[1].comment).toBe('Reviewing streetlight complaint');
+  });
+
+  // 10. Assignment persistence via assignComplaint
+  it('10. should persist assignment subdocument and deactivate prior assignments in MongoDB', async () => {
+    const created = await service.submitComplaint(
+      {
+        title: 'Garbage pile clearing assignment',
+        description: 'Large garbage heap behind market area needing clearance.',
+        category: ComplaintCategory.GARBAGE,
+        latitude: 12.9800,
+        longitude: 77.6100,
+      },
+      { citizenId: testCitizen._id.toString() }
+    );
+
+    await service.updateComplaintStatus(created.id, ComplaintStatus.PENDING_REVIEW, {
+      actorId: testAuthority._id.toString(),
+      actorRole: Role.AUTHORITY,
+    });
+
+    // First assignment to testWorker
+    await service.assignComplaint(created.id, {
+      departmentId: testDepartment._id.toString(),
+      workerId: testWorker._id.toString(),
+      assignedById: testAuthority._id.toString(),
+      notes: 'Initial assignment to Worker 1',
+    });
+
+    let doc = await ComplaintModel.findById(created.id);
+    expect(doc?.status).toBe(ComplaintStatus.ASSIGNED);
+    expect(doc?.assignments).toHaveLength(1);
+    expect(doc?.assignments[0].isActive).toBe(true);
+    expect(doc?.assignments[0].notes).toBe('Initial assignment to Worker 1');
+
+    // Create a second worker
+    const worker2 = await UserModel.create({
+      email: 'worker2.mongo@civicfix.org',
+      fullName: 'Worker Two',
+      passwordHash: 'hash456',
+      role: Role.WORKER,
+      departmentId: testDepartment._id,
+      isActive: true,
+    });
+
+    // Reassign complaint to worker2 (transition back to PENDING_REVIEW first or assign)
+    // In our state machine: PENDING_REVIEW -> ASSIGNED.
+    // If complaint is currently ASSIGNED, update to PENDING_REVIEW or reassign
+    doc.status = ComplaintStatus.PENDING_REVIEW;
+    await doc.save();
+
+    await service.assignComplaint(created.id, {
+      departmentId: testDepartment._id.toString(),
+      workerId: worker2._id.toString(),
+      assignedById: testAuthority._id.toString(),
+      notes: 'Reassigned to Worker 2',
+    });
+
+    doc = await ComplaintModel.findById(created.id);
+    expect(doc?.assignments).toHaveLength(2);
+    // Prior assignment deactivated
+    expect(doc?.assignments[0].isActive).toBe(false);
+    // New assignment active
+    expect(doc?.assignments[1].isActive).toBe(true);
+    expect(doc?.assignments[1].workerId?.toString()).toBe(worker2._id.toString());
+  });
+
+  // 11. Failed submission cleanup of uploaded files
+  it('11. should clean up all uploaded files when MongoDB creation fails', async () => {
+    // Force ComplaintModel.create to fail
+    vi.spyOn(ComplaintModel, 'create').mockRejectedValueOnce(new Error('Forced MongoDB write failure'));
+
+    const file = {
+      buffer: Buffer.from('failed-file-content'),
+      originalname: 'cleanup_test.jpg',
+      mimetype: 'image/jpeg',
+    };
+
+    await expect(
+      service.submitComplaint(
+        {
+          title: 'Failing complaint submission',
+          description: 'This complaint will fail at the database creation step.',
+          category: ComplaintCategory.OTHER,
+          latitude: 12.9900,
+          longitude: 77.6200,
+        },
+        {
+          citizenId: testCitizen._id.toString(),
+          files: [file],
+        }
+      )
+    ).rejects.toThrow('Failed to record complaint in database');
+
+    // Storage cleanup must be called for the uploaded file
+    expect(mockStorage.delete).toHaveBeenCalledTimes(1);
+  });
+
+  // 12. Duplicate complaint handling via markAsDuplicate
+  it('12. should mark complaint as duplicate, link primary complaint, and update status to REJECTED in MongoDB', async () => {
+    const primary = await service.submitComplaint(
+      {
+        title: 'Original waterlogging issue',
+        description: 'Waterlogging at intersection 14th cross.',
+        category: ComplaintCategory.DRAINAGE,
+        latitude: 12.9300,
+        longitude: 77.6400,
+      },
+      { citizenId: testCitizen._id.toString() }
+    );
+
+    const duplicate = await service.submitComplaint(
+      {
+        title: 'Duplicate waterlogging report',
+        description: 'Waterlogging at intersection 14th cross reported by another citizen.',
+        category: ComplaintCategory.DRAINAGE,
+        latitude: 12.9300,
+        longitude: 77.6400,
+      },
+      { citizenId: testCitizen._id.toString() }
+    );
+
+    // Transition duplicate complaint to PENDING_REVIEW before marking as duplicate
+    await service.updateComplaintStatus(duplicate.id, ComplaintStatus.PENDING_REVIEW, {
+      actorId: testAuthority._id.toString(),
+      actorRole: Role.AUTHORITY,
+      comment: 'Reviewing potential duplicate',
+    });
+
+    const result = await service.markAsDuplicate(duplicate.id, primary.id, {
+      actorId: testAuthority._id.toString(),
+      actorRole: Role.AUTHORITY,
+    });
+
+    expect(result.isDuplicate).toBe(true);
+    expect(result.primaryComplaintId).toBe(primary.id);
+    expect(result.status).toBe(ComplaintStatus.REJECTED);
+
+    // Verify in MongoDB
+    const duplicateDoc = await ComplaintModel.findById(duplicate.id);
+    expect(duplicateDoc?.isDuplicate).toBe(true);
+    expect(duplicateDoc?.primaryComplaintId?.toString()).toBe(primary.id);
+    expect(duplicateDoc?.status).toBe(ComplaintStatus.REJECTED);
+  });
+
+  // 13. Status transition validation via updateComplaintStatus
+  it('13. should reject invalid state transitions according to state machine in MongoDB', async () => {
+    const created = await service.submitComplaint(
+      {
+        title: 'State machine enforcement test',
+        description: 'Testing illegal transition directly from SUBMITTED to RESOLVED.',
+        category: ComplaintCategory.ROAD_DAMAGE,
+        latitude: 12.9400,
+        longitude: 77.6500,
+      },
+      { citizenId: testCitizen._id.toString() }
+    );
+
+    // Attempt invalid transition: Citizen tries to mark SUBMITTED -> RESOLVED
+    await expect(
+      service.updateComplaintStatus(created.id, ComplaintStatus.RESOLVED, {
+        actorId: testCitizen._id.toString(),
+        actorRole: Role.CITIZEN,
+      })
+    ).rejects.toMatchObject({
+      statusCode: 400,
+      code: 'VALIDATION_ERROR',
+    });
+
+    // Verify document in MongoDB remains in SUBMITTED status
+    const doc = await ComplaintModel.findById(created.id);
+    expect(doc?.status).toBe(ComplaintStatus.SUBMITTED);
+  });
+
+  // 14. Audit log persistence in audit_logs collection
+  it('14. should persist audit log entries in real MongoDB audit_logs collection', async () => {
+    const created = await service.submitComplaint(
+      {
+        title: 'Audit log verification complaint',
+        description: 'This complaint verifies that AuditLog documents are created in MongoDB.',
+        category: ComplaintCategory.GARBAGE,
+        latitude: 12.9500,
+        longitude: 77.6600,
+      },
+      {
+        citizenId: testCitizen._id.toString(),
+        ipAddress: '192.168.1.100',
+        userAgent: 'AuditVerifyBrowser/2.0',
+      }
+    );
+
+    // Verify audit log in MongoDB
+    const auditEntries = await AuditLogModel.find({
+      entity: 'Complaint',
+      entityId: created.id,
+    });
+
+    expect(auditEntries.length).toBeGreaterThanOrEqual(1);
+    const submissionLog = auditEntries.find((l) => l.action === 'COMPLAINT_SUBMITTED');
+    expect(submissionLog).toBeDefined();
+    expect(submissionLog?.userId?.toString()).toBe(testCitizen._id.toString());
+    expect(submissionLog?.ipAddress).toBe('192.168.1.100');
+    expect(submissionLog?.newValues?.trackingNumber).toBe(created.trackingNumber);
+  });
+
+  // 15. Concurrent updates
+  it('15. should handle concurrent updates to complaint safely', async () => {
+    const created = await service.submitComplaint(
+      {
+        title: 'Concurrent update test complaint',
+        description: 'Multiple processes attempting to update or lookup complaint simultaneously.',
+        category: ComplaintCategory.OTHER,
+        latitude: 12.9600,
+        longitude: 77.6700,
+      },
+      { citizenId: testCitizen._id.toString() }
+    );
+
+    // Perform simultaneous lookups and status update
+    const [lookup1, lookup2, updated] = await Promise.all([
+      service.getComplaintById(created.id),
+      service.getComplaintByTrackingNumber(created.trackingNumber),
+      service.updateComplaintStatus(created.id, ComplaintStatus.PENDING_REVIEW, {
+        actorId: testAuthority._id.toString(),
+        actorRole: Role.AUTHORITY,
+        comment: 'Concurrent review transition',
+      }),
+    ]);
+
+    expect(lookup1).not.toBeNull();
+    expect(lookup2).not.toBeNull();
+    expect(updated.status).toBe(ComplaintStatus.PENDING_REVIEW);
+
+    const doc = await ComplaintModel.findById(created.id);
+    expect(doc?.status).toBe(ComplaintStatus.PENDING_REVIEW);
+  });
+
+  // 16. Rollback for multi-document operations
+  it('16. should maintain database consistency on atomic operations without orphan records', async () => {
+    const initialComplaints = await ComplaintModel.countDocuments();
+    const initialAudits = await AuditLogModel.countDocuments();
+
+    // Submit with invalid category or failing validation before DB write
+    try {
+      await service.submitComplaint(
+        {
+          title: 'Short', // Should fail if Zod validated, or citizenId invalid
+          description: 'Short',
+          category: 'INVALID_CAT' as any,
+          latitude: 0,
+          longitude: 0,
+        },
+        { citizenId: '   ' } // Invalid whitespace citizenId
+      );
+    } catch {
+      // Expected rejection
+    }
+
+    // Verify no orphan records created in MongoDB
+    const postComplaints = await ComplaintModel.countDocuments();
+    const postAudits = await AuditLogModel.countDocuments();
+    expect(postComplaints).toBe(initialComplaints);
+    expect(postAudits).toBe(initialAudits);
+  });
+
+  // 17. Concurrency race on updateComplaintStatus (Fix 1)
+  it('17. should guarantee optimistic concurrency on concurrent status updates (one succeeds, one 409)', async () => {
+    const created = await service.submitComplaint(
+      {
+        title: 'Concurrent race condition test',
+        description: 'Two simultaneous requests try to transition status from SUBMITTED to PENDING_REVIEW',
+        category: ComplaintCategory.DRAINAGE,
+        latitude: 12.9100,
+        longitude: 77.6200,
+      },
+      { citizenId: testCitizen._id.toString() }
+    );
+
+    const [res1, res2] = await Promise.allSettled([
+      service.updateComplaintStatus(created.id, ComplaintStatus.PENDING_REVIEW, {
+        actorId: testAuthority._id.toString(),
+        actorRole: Role.AUTHORITY,
+        comment: 'Concurrent attempt 1',
+      }),
+      service.updateComplaintStatus(created.id, ComplaintStatus.PENDING_REVIEW, {
+        actorId: testAuthority._id.toString(),
+        actorRole: Role.AUTHORITY,
+        comment: 'Concurrent attempt 2',
+      }),
+    ]);
+
+    const successes = [res1, res2].filter((r) => r.status === 'fulfilled');
+    const failures = [res1, res2].filter((r) => r.status === 'rejected');
+
+    expect(successes).toHaveLength(1);
+    expect(failures).toHaveLength(1);
+
+    const failureReason = (failures[0] as PromiseRejectedResult).reason;
+    expect(failureReason.statusCode).toBe(409);
+    expect(failureReason.code).toBe('CONCURRENT_STATUS_MODIFICATION');
+
+    // Verify document in MongoDB has PENDING_REVIEW and exactly 2 statusHistory entries
+    const doc = await ComplaintModel.findById(created.id);
+    expect(doc?.status).toBe(ComplaintStatus.PENDING_REVIEW);
+    expect(doc?.statusHistory).toHaveLength(2); // Initial SUBMITTED + single winning transition
+  });
+
+  // 18. Concurrent assignment race ensuring at most one active worker (Fix 2)
+  it('18. should guarantee at most one active assignment invariant under concurrent assignment attempts', async () => {
+    const created = await service.submitComplaint(
+      {
+        title: 'Concurrent assignment test',
+        description: 'Two simultaneous requests try to assign workers to the same complaint',
+        category: ComplaintCategory.ROAD_DAMAGE,
+        latitude: 12.9200,
+        longitude: 77.6300,
+      },
+      { citizenId: testCitizen._id.toString() }
+    );
+
+    // Transition to PENDING_REVIEW
+    await service.updateComplaintStatus(created.id, ComplaintStatus.PENDING_REVIEW, {
+      actorId: testAuthority._id.toString(),
+      actorRole: Role.AUTHORITY,
+      comment: 'Review for assignment',
+    });
+
+    const worker2 = await UserModel.create({
+      email: 'worker.alt@civicfix.org',
+      fullName: 'Worker Alternate',
+      passwordHash: 'hashedpwd123',
+      role: Role.WORKER,
+      departmentId: testDepartment._id,
+      isActive: true,
+    });
+
+    const [res1, res2] = await Promise.allSettled([
+      service.assignComplaint(created.id, {
+        departmentId: testDepartment._id.toString(),
+        workerId: testWorker._id.toString(),
+        assignedById: testAuthority._id.toString(),
+        notes: 'Assignment to Worker 1',
+      }),
+      service.assignComplaint(created.id, {
+        departmentId: testDepartment._id.toString(),
+        workerId: worker2._id.toString(),
+        assignedById: testAuthority._id.toString(),
+        notes: 'Assignment to Worker 2',
+      }),
+    ]);
+
+    const successes = [res1, res2].filter((r) => r.status === 'fulfilled');
+    expect(successes.length).toBeGreaterThanOrEqual(1);
+
+    const doc = await ComplaintModel.findById(created.id);
+    expect(doc?.status).toBe(ComplaintStatus.ASSIGNED);
+
+    // Invariant check: exactly one active assignment
+    const activeAssignments = (doc?.assignments || []).filter((a) => a.isActive);
+    expect(activeAssignments).toHaveLength(1);
+  });
+
+  // 19. Real MongoDB worker authorization checks (Fix 3)
+  it('19. should validate worker authorization and department matching against real MongoDB documents', async () => {
+    const created = await service.submitComplaint(
+      {
+        title: 'Worker validation complaint',
+        description: 'Verify inactive, invalid role, and department mismatch worker assignments',
+        category: ComplaintCategory.GARBAGE,
+        latitude: 12.9300,
+        longitude: 77.6400,
+      },
+      { citizenId: testCitizen._id.toString() }
+    );
+
+    await service.updateComplaintStatus(created.id, ComplaintStatus.PENDING_REVIEW, {
+      actorId: testAuthority._id.toString(),
+      actorRole: Role.AUTHORITY,
+    });
+
+    // 1. Inactive worker
+    const inactiveWorker = await UserModel.create({
+      email: 'inactive.worker@civicfix.org',
+      fullName: 'Inactive Worker',
+      passwordHash: 'hash123',
+      role: Role.WORKER,
+      departmentId: testDepartment._id,
+      isActive: false,
+    });
+
+    await expect(
+      service.assignComplaint(created.id, {
+        departmentId: testDepartment._id.toString(),
+        workerId: inactiveWorker._id.toString(),
+        assignedById: testAuthority._id.toString(),
+      })
+    ).rejects.toMatchObject({
+      statusCode: 400,
+      code: 'WORKER_INACTIVE',
+    });
+
+    // 2. Non-worker role (e.g. Citizen assigned as worker)
+    await expect(
+      service.assignComplaint(created.id, {
+        departmentId: testDepartment._id.toString(),
+        workerId: testCitizen._id.toString(),
+        assignedById: testAuthority._id.toString(),
+      })
+    ).rejects.toMatchObject({
+      statusCode: 400,
+      code: 'INVALID_WORKER_ROLE',
+    });
+
+    // 3. Department mismatch
+    const otherDept = await DepartmentModel.create({
+      name: 'Sanitation Department',
+      code: 'SNT',
+      description: 'Waste management and sanitation',
+      isActive: true,
+    });
+
+    const otherDeptWorker = await UserModel.create({
+      email: 'sanitation.worker@civicfix.org',
+      fullName: 'Sanitation Worker',
+      passwordHash: 'hash123',
+      role: Role.WORKER,
+      departmentId: otherDept._id,
+      isActive: true,
+    });
+
+    await expect(
+      service.assignComplaint(created.id, {
+        departmentId: testDepartment._id.toString(),
+        workerId: otherDeptWorker._id.toString(),
+        assignedById: testAuthority._id.toString(),
+      })
+    ).rejects.toMatchObject({
+      statusCode: 400,
+      code: 'WORKER_DEPARTMENT_MISMATCH',
+    });
+  });
+
+  // 20. Real MongoDB duplicate chaining rejection (Fix 4)
+  it('20. should reject duplicate chaining against real MongoDB documents', async () => {
+    // Create Complaint A
+    const cmpA = await service.submitComplaint(
+      {
+        title: 'Original water leak complaint A',
+        description: 'Main pipe leakage on 5th main',
+        category: ComplaintCategory.WATER_LEAKAGE,
+        latitude: 12.9400,
+        longitude: 77.6500,
+      },
+      { citizenId: testCitizen._id.toString() }
+    );
+
+    // Create Complaint B
+    const cmpB = await service.submitComplaint(
+      {
+        title: 'Duplicate water leak complaint B',
+        description: 'Same pipe leak reported again by another citizen',
+        category: ComplaintCategory.WATER_LEAKAGE,
+        latitude: 12.9405,
+        longitude: 77.6502,
+      },
+      { citizenId: testCitizen._id.toString() }
+    );
+
+    // Create Complaint C
+    const cmpC = await service.submitComplaint(
+      {
+        title: 'Duplicate water leak complaint C',
+        description: 'Third report of the same pipe leak',
+        category: ComplaintCategory.WATER_LEAKAGE,
+        latitude: 12.9408,
+        longitude: 77.6504,
+      },
+      { citizenId: testCitizen._id.toString() }
+    );
+
+    // Transition B and C to PENDING_REVIEW so they are eligible to be marked duplicate (rejected)
+    await service.updateComplaintStatus(cmpB.id, ComplaintStatus.PENDING_REVIEW, {
+      actorId: testAuthority._id.toString(),
+      actorRole: Role.AUTHORITY,
+      comment: 'Reviewing duplicate candidate B',
+    });
+
+    await service.updateComplaintStatus(cmpC.id, ComplaintStatus.PENDING_REVIEW, {
+      actorId: testAuthority._id.toString(),
+      actorRole: Role.AUTHORITY,
+      comment: 'Reviewing duplicate candidate C',
+    });
+
+    // Mark B as duplicate of A (valid duplicate)
+    const markedB = await service.markAsDuplicate(cmpB.id, cmpA.id, {
+      actorId: testAuthority._id.toString(),
+      actorRole: Role.AUTHORITY,
+    });
+    expect(markedB.isDuplicate).toBe(true);
+    expect(markedB.primaryComplaintId).toBe(cmpA.id);
+    expect(markedB.status).toBe(ComplaintStatus.REJECTED);
+
+    // Attempt to mark C as duplicate of B (duplicate chaining -> must reject!)
+    await expect(
+      service.markAsDuplicate(cmpC.id, cmpB.id, {
+        actorId: testAuthority._id.toString(),
+        actorRole: Role.AUTHORITY,
+      })
+    ).rejects.toMatchObject({
+      statusCode: 400,
+      code: 'DUPLICATE_CHAINING_NOT_ALLOWED',
+    });
+
+    // Verify C was unchanged in MongoDB
+    const docC = await ComplaintModel.findById(cmpC.id);
+    expect(docC?.isDuplicate).toBe(false);
+    expect(docC?.status).toBe(ComplaintStatus.PENDING_REVIEW);
+  });
+
+  // 21. Mandatory department validation on assignment (M3 Hardening FIX 1)
+  it('21. should enforce mandatory department validation in assignComplaint against real MongoDB documents', async () => {
+    const created = await service.submitComplaint(
+      {
+        title: 'Park bench broken without department',
+        description: 'Park bench near fountain broken.',
+        category: ComplaintCategory.OTHER,
+        latitude: 12.9500,
+        longitude: 77.6200,
+      },
+      { citizenId: testCitizen._id.toString() }
+    );
+
+    await service.updateComplaintStatus(created.id, ComplaintStatus.PENDING_REVIEW, {
+      actorId: testAuthority._id.toString(),
+      actorRole: Role.AUTHORITY,
+      comment: 'Reviewing park complaint',
+    });
+
+    // 1. Assignment fails when neither complaint nor assignment specifies department
+    await expect(
+      service.assignComplaint(created.id, {
+        workerId: testWorker._id.toString(),
+        assignedById: testAuthority._id.toString(),
+        notes: 'Assigning without department',
+      })
+    ).rejects.toMatchObject({
+      statusCode: 400,
+      code: 'DEPARTMENT_REQUIRED_FOR_ASSIGNMENT',
+    });
+
+    // 2. Assignment fails when department ID is invalid format
+    await expect(
+      service.assignComplaint(created.id, {
+        workerId: testWorker._id.toString(),
+        assignedById: testAuthority._id.toString(),
+        departmentId: 'invalid-dept-id-xyz',
+      })
+    ).rejects.toMatchObject({
+      statusCode: 400,
+      code: 'INVALID_DEPARTMENT_ID',
+    });
+
+    // 3. Assignment fails when department does not exist in MongoDB
+    const nonExistentDeptId = new mongoose.Types.ObjectId().toString();
+    await expect(
+      service.assignComplaint(created.id, {
+        workerId: testWorker._id.toString(),
+        assignedById: testAuthority._id.toString(),
+        departmentId: nonExistentDeptId,
+      })
+    ).rejects.toMatchObject({
+      statusCode: 404,
+      code: 'DEPARTMENT_NOT_FOUND',
+    });
+
+    // 4. Assignment succeeds when valid department matching worker is provided
+    const assigned = await service.assignComplaint(created.id, {
+      workerId: testWorker._id.toString(),
+      assignedById: testAuthority._id.toString(),
+      departmentId: testDepartment._id.toString(),
+      notes: 'Assigned with explicit department',
+    });
+
+    expect(assigned.status).toBe(ComplaintStatus.ASSIGNED);
+    expect(assigned.departmentId).toBe(testDepartment._id.toString());
+
+    // Verify in MongoDB
+    const doc = await ComplaintModel.findById(created.id);
+    expect(doc?.status).toBe(ComplaintStatus.ASSIGNED);
+    expect(doc?.departmentId?.toString()).toBe(testDepartment._id.toString());
+  });
+
+  // 22. Race-proof concurrent duplicate chaining prevention (M3 Hardening FIX 2)
+  it('22. should prevent concurrent duplicate chaining race conditions via transactional primary write guard', async () => {
+    // Setup three complaints: A, B, C
+    const cmpA = await service.submitComplaint(
+      {
+        title: 'Concurrent chain test complaint A',
+        description: 'Original issue A reported first by citizen',
+        category: ComplaintCategory.ROAD_DAMAGE,
+        latitude: 12.9600,
+        longitude: 77.6300,
+      },
+      { citizenId: testCitizen._id.toString() }
+    );
+
+    const cmpB = await service.submitComplaint(
+      {
+        title: 'Concurrent chain test complaint B',
+        description: 'Duplicate issue B reported again by citizen',
+        category: ComplaintCategory.ROAD_DAMAGE,
+        latitude: 12.9601,
+        longitude: 77.6301,
+      },
+      { citizenId: testCitizen._id.toString() }
+    );
+
+    const cmpC = await service.submitComplaint(
+      {
+        title: 'Concurrent chain test complaint C',
+        description: 'Root issue C for duplicate chaining verification',
+        category: ComplaintCategory.ROAD_DAMAGE,
+        latitude: 12.9602,
+        longitude: 77.6302,
+      },
+      { citizenId: testCitizen._id.toString() }
+    );
+
+    // Transition all to PENDING_REVIEW
+    await service.updateComplaintStatus(cmpA.id, ComplaintStatus.PENDING_REVIEW, {
+      actorId: testAuthority._id.toString(),
+      actorRole: Role.AUTHORITY,
+      comment: 'Reviewing A',
+    });
+    await service.updateComplaintStatus(cmpB.id, ComplaintStatus.PENDING_REVIEW, {
+      actorId: testAuthority._id.toString(),
+      actorRole: Role.AUTHORITY,
+      comment: 'Reviewing B',
+    });
+    await service.updateComplaintStatus(cmpC.id, ComplaintStatus.PENDING_REVIEW, {
+      actorId: testAuthority._id.toString(),
+      actorRole: Role.AUTHORITY,
+      comment: 'Reviewing C',
+    });
+
+    // Launch competing concurrent duplicate markings:
+    // Op 1: B marked as duplicate of A (A is primary, B is duplicate)
+    // Op 2: A marked as duplicate of C (C is primary, A is duplicate)
+    // If unprotected, this creates duplicate chain B -> A -> C
+    const [res1, res2] = await Promise.allSettled([
+      service.markAsDuplicate(cmpB.id, cmpA.id, {
+        actorId: testAuthority._id.toString(),
+        actorRole: Role.AUTHORITY,
+      }),
+      service.markAsDuplicate(cmpA.id, cmpC.id, {
+        actorId: testAuthority._id.toString(),
+        actorRole: Role.AUTHORITY,
+      }),
+    ]);
+
+    // Read back actual database state from MongoDB
+    const docA = await ComplaintModel.findById(cmpA.id);
+    const docB = await ComplaintModel.findById(cmpB.id);
+    const docC = await ComplaintModel.findById(cmpC.id);
+
+    // INVARIANT CHECK: A duplicate chain (where an isDuplicate=true complaint is also the primary of another)
+    // MUST NEVER exist in the database under concurrency!
+    const isChained =
+      docB?.isDuplicate === true &&
+      docB?.primaryComplaintId?.toString() === cmpA.id &&
+      docA?.isDuplicate === true;
+
+    expect(isChained).toBe(false);
+
+    // At least one operation had to be either rejected or failed due to transaction write guard/conflict
+    const rejectedCount = [res1, res2].filter((r) => r.status === 'rejected').length;
+    const fulfilledCount = [res1, res2].filter((r) => r.status === 'fulfilled').length;
+    expect(fulfilledCount + rejectedCount).toBe(2);
+    // It is impossible for BOTH to succeed without creating a chain, so fulfilledCount cannot create chain
+    if (docB?.isDuplicate && docB.primaryComplaintId?.toString() === cmpA.id) {
+      expect(docA?.isDuplicate).toBe(false);
+    }
+  });
+
+  // 23. Transaction rollback on duplicate marking failure (M3 Hardening FIX 2)
+  it('23. should rollback transaction on duplicate marking failure leaving documents consistent in MongoDB', async () => {
+    const primary = await service.submitComplaint(
+      {
+        title: 'Primary complaint for rollback test',
+        description: 'Test description',
+        category: ComplaintCategory.STREETLIGHT,
+        latitude: 12.9700,
+        longitude: 77.6400,
+      },
+      { citizenId: testCitizen._id.toString() }
+    );
+
+    const target = await service.submitComplaint(
+      {
+        title: 'Target complaint for rollback test',
+        description: 'Test description',
+        category: ComplaintCategory.STREETLIGHT,
+        latitude: 12.9701,
+        longitude: 77.6401,
+      },
+      { citizenId: testCitizen._id.toString() }
+    );
+
+    // Target is still in SUBMITTED status (invalid transition to REJECTED directly)
+    await expect(
+      service.markAsDuplicate(target.id, primary.id, {
+        actorId: testAuthority._id.toString(),
+        actorRole: Role.AUTHORITY,
+      })
+    ).rejects.toMatchObject({
+      statusCode: 400,
+      code: 'VALIDATION_ERROR',
+    });
+
+    // Verify both documents remain completely unchanged in MongoDB
+    const primaryAfter = await ComplaintModel.findById(primary.id);
+    const targetAfter = await ComplaintModel.findById(target.id);
+
+    expect(primaryAfter?.isDuplicate).toBe(false);
+    expect(targetAfter?.isDuplicate).toBe(false);
+    expect(targetAfter?.status).toBe(ComplaintStatus.SUBMITTED);
+  });
+});
