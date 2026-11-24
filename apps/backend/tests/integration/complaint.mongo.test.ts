@@ -1163,4 +1163,119 @@ describe('Real MongoDB Integration Tests (Replica Set rs0) — Complaint Service
     expect(targetAfter?.isDuplicate).toBe(false);
     expect(targetAfter?.status).toBe(ComplaintStatus.SUBMITTED);
   });
+
+  // 24. Worker active assignment enforcement in real MongoDB (M4A Hardening)
+  it('24. should prevent worker from updating status on complaints assigned to another worker in real MongoDB', async () => {
+    // Create second worker in the same department
+    const otherWorker = await UserModel.create({
+      email: 'worker2.mongo@civicfix.org',
+      fullName: 'Worker Two Mongo',
+      passwordHash: 'hashedpwd123',
+      role: Role.WORKER,
+      departmentId: testDepartment._id,
+      isActive: true,
+    });
+
+    const complaint = await service.submitComplaint(
+      {
+        title: 'Street light repair assignment test',
+        description: 'Test description for worker active assignment',
+        category: ComplaintCategory.STREETLIGHT,
+        latitude: 12.9710,
+        longitude: 77.6410,
+      },
+      { citizenId: testCitizen._id.toString() }
+    );
+
+    // Route to testDepartment so department authority can triage
+    await ComplaintModel.updateOne({ _id: complaint.id }, { $set: { departmentId: testDepartment._id } });
+
+    // Triage to PENDING_REVIEW
+    await service.updateComplaintStatus(complaint.id, ComplaintStatus.PENDING_REVIEW, {
+      actorId: testAuthority._id.toString(),
+      actorRole: Role.AUTHORITY,
+      actorDepartmentId: testDepartment._id.toString(),
+    });
+
+    // Assign to otherWorker
+    await service.assignComplaint(complaint.id, {
+      workerId: otherWorker._id.toString(),
+      assignedById: testAuthority._id.toString(),
+      departmentId: testDepartment._id.toString(),
+    });
+
+    // testWorker attempts to advance status to IN_PROGRESS
+    await expect(
+      service.updateComplaintStatus(complaint.id, ComplaintStatus.IN_PROGRESS, {
+        actorId: testWorker._id.toString(),
+        actorRole: Role.WORKER,
+        actorDepartmentId: testDepartment._id.toString(),
+      })
+    ).rejects.toMatchObject({
+      statusCode: 403,
+      code: 'FORBIDDEN',
+    });
+
+    // otherWorker (the active assignee) successfully advances status to IN_PROGRESS
+    const updated = await service.updateComplaintStatus(complaint.id, ComplaintStatus.IN_PROGRESS, {
+      actorId: otherWorker._id.toString(),
+      actorRole: Role.WORKER,
+      actorDepartmentId: testDepartment._id.toString(),
+    });
+
+    expect(updated.status).toBe(ComplaintStatus.IN_PROGRESS);
+  });
+
+  // 25. Department duplicate isolation in real MongoDB (M4A Hardening)
+  it('25. should prevent authority from marking duplicate when complaints belong to different departments in real MongoDB', async () => {
+    const secondDept = await DepartmentModel.create({
+      name: 'Water Supply & Sewerage',
+      code: 'BWSSB',
+      description: 'Water pipelines and sanitation',
+      isActive: true,
+    });
+
+    // Primary in secondDept
+    const primary = await ComplaintModel.create({
+      trackingNumber: 'CF-20261124-WATER001',
+      citizenId: testCitizen._id,
+      departmentId: secondDept._id,
+      title: 'Water pipe leak',
+      description: 'Severe water pipeline leakage on main road',
+      category: ComplaintCategory.WATER_LEAKAGE,
+      location: { type: 'Point', coordinates: [77.64, 12.97] },
+      status: ComplaintStatus.PENDING_REVIEW,
+      isDuplicate: false,
+    });
+
+    // Target in testDepartment (PWD)
+    const target = await ComplaintModel.create({
+      trackingNumber: 'CF-20261124-ROADS001',
+      citizenId: testCitizen._id,
+      departmentId: testDepartment._id,
+      title: 'Road depression from water leak',
+      description: 'Pothole caused by water leak on main road',
+      category: ComplaintCategory.ROAD_DAMAGE,
+      location: { type: 'Point', coordinates: [77.64, 12.97] },
+      status: ComplaintStatus.PENDING_REVIEW,
+      isDuplicate: false,
+    });
+
+    // PWD authority attempts to mark duplicate linking to BWSSB primary
+    await expect(
+      service.markAsDuplicate(target._id.toString(), primary._id.toString(), {
+        actorId: testAuthority._id.toString(),
+        actorRole: Role.AUTHORITY,
+        actorDepartmentId: testDepartment._id.toString(),
+      })
+    ).rejects.toMatchObject({
+      statusCode: 403,
+      code: 'FORBIDDEN',
+    });
+
+    // Verify target remains unchanged
+    const targetAfter = await ComplaintModel.findById(target._id);
+    expect(targetAfter?.isDuplicate).toBe(false);
+    expect(targetAfter?.status).toBe(ComplaintStatus.PENDING_REVIEW);
+  });
 });

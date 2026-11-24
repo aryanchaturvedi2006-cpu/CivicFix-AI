@@ -16,7 +16,7 @@ import { IStorageProvider, StoredFile } from './storage/storage.interface.js';
 import { getStorageProvider, cleanupUploadedFiles } from './storage/index.js';
 import { AuditService } from './audit.service.js';
 import { generateTrackingNumber } from '../utils/tracking.util.js';
-import { AppError, NotFoundError, ValidationError, ConflictError, InternalServerError } from '../utils/errors.js';
+import { AppError, NotFoundError, ValidationError, ConflictError, InternalServerError, ForbiddenError } from '../utils/errors.js';
 import { logger } from '../utils/logger.util.js';
 import { ComplaintStateMachine, SYSTEM_ROLE } from './state-machine.service.js';
 
@@ -654,7 +654,12 @@ export class ComplaintService {
   public async updateComplaintStatus(
     complaintId: string,
     targetStatus: ComplaintStatus,
-    context: { actorId: string; actorRole: Role | typeof SYSTEM_ROLE; comment?: string }
+    context: {
+      actorId: string;
+      actorRole: Role | typeof SYSTEM_ROLE;
+      actorDepartmentId?: string | null;
+      comment?: string;
+    }
   ): Promise<ComplaintSubmissionResult> {
     const doc = await ComplaintModel.findById(complaintId);
     if (!doc) {
@@ -668,6 +673,58 @@ export class ComplaintService {
       context.actorRole,
       context.comment
     );
+
+    // Enforce worker active assignment authorization
+    if (context.actorRole === Role.WORKER) {
+      const activeAssignment = doc.assignments?.find(
+        (a) =>
+          (a.workerId?.toString ? a.workerId.toString() : String(a.workerId)) === context.actorId &&
+          a.isActive === true
+      );
+
+      if (!activeAssignment) {
+        throw new ForbiddenError(
+          'Access denied. You do not have an active assignment on this complaint.',
+          'FORBIDDEN'
+        );
+      }
+
+      // Department check for worker: reject cross-department even if inconsistent assignment exists
+      if (
+        doc.departmentId &&
+        context.actorDepartmentId &&
+        doc.departmentId.toString() !== context.actorDepartmentId.toString()
+      ) {
+        throw new ForbiddenError(
+          'Access denied. You cannot modify complaints belonging to another department.',
+          'FORBIDDEN'
+        );
+      }
+
+      // Check if worker account is active
+      if (mongoose.Types.ObjectId.isValid(context.actorId)) {
+        const workerDoc = await UserModel.findById(context.actorId).select('isActive');
+        if (workerDoc && !workerDoc.isActive) {
+          throw new ForbiddenError('Worker account is inactive', 'WORKER_INACTIVE');
+        }
+      }
+    }
+
+    // Enforce authority department isolation
+    if (context.actorRole === Role.AUTHORITY && context.actorDepartmentId) {
+      if (!doc.departmentId) {
+        throw new ForbiddenError(
+          'Access denied. Departmental authorities cannot modify unrouted department-less complaints.',
+          'FORBIDDEN'
+        );
+      }
+      if (doc.departmentId.toString() !== context.actorDepartmentId.toString()) {
+        throw new ForbiddenError(
+          'Access denied. You cannot modify complaints belonging to another department.',
+          'FORBIDDEN'
+        );
+      }
+    }
 
     const actorObjId = mongoose.Types.ObjectId.isValid(context.actorId)
       ? new mongoose.Types.ObjectId(context.actorId)
@@ -914,7 +971,7 @@ export class ComplaintService {
   public async markAsDuplicate(
     complaintId: string,
     primaryComplaintId: string,
-    context: { actorId: string; actorRole: Role }
+    context: { actorId: string; actorRole: Role; actorDepartmentId?: string | null }
   ): Promise<ComplaintSubmissionResult> {
     if (complaintId === primaryComplaintId) {
       throw new ValidationError('A complaint cannot be marked as a duplicate of itself', 'SELF_DUPLICATION_NOT_ALLOWED');
@@ -964,6 +1021,25 @@ export class ComplaintService {
       const complaint = await ComplaintModel.findById(complaintId, null, sessionOpt);
       if (!complaint) {
         throw new NotFoundError(`Complaint with ID '${complaintId}' not found`, 'COMPLAINT_NOT_FOUND');
+      }
+
+      // Authority department isolation check: both complaints must have department matching authority department
+      if (context.actorRole === Role.AUTHORITY && context.actorDepartmentId) {
+        if (!complaint.departmentId || !primary.departmentId) {
+          throw new ForbiddenError(
+            'Access denied. Departmental authorities cannot mark duplicates on department-less complaints.',
+            'FORBIDDEN'
+          );
+        }
+        if (
+          complaint.departmentId.toString() !== context.actorDepartmentId.toString() ||
+          primary.departmentId.toString() !== context.actorDepartmentId.toString()
+        ) {
+          throw new ForbiddenError(
+            'Access denied. Both complaints must belong to your assigned department.',
+            'FORBIDDEN'
+          );
+        }
       }
 
       const comment = `Marked as duplicate of complaint #${primary.trackingNumber}`;

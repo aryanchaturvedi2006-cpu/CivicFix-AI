@@ -3,10 +3,12 @@ import request from 'supertest';
 import { createApp } from '../../src/app.js';
 import { prisma } from '../../src/config/prisma.js';
 import { Role } from '../../src/constants/roles.js';
+import { ComplaintStatus } from '../../src/constants/status.js';
 import { TokenService } from '../../src/services/token.service.js';
 import { IStorageProvider, StoredFile } from '../../src/services/storage/storage.interface.js';
 import { setStorageProvider } from '../../src/services/storage/index.js';
 import { ComplaintController } from '../../src/controllers/complaint.controller.js';
+import { ConflictError, ValidationError } from '../../src/utils/errors.js';
 
 import mongoose from 'mongoose';
 import { ComplaintModel, UserModel, AuditLogModel } from '../../src/models/index.js';
@@ -103,13 +105,13 @@ describe('Complaint Intake API Integration Tests (POST /api/v1/complaints)', () 
     },
   };
 
-  function getAccessToken(userId: string, role: Role = Role.CITIZEN): string {
+  function getAccessToken(userId: string, role: Role = Role.CITIZEN, departmentId: string | null = null): string {
     return TokenService.generateAccessToken({
       sub: userId,
       email: `${userId}@example.com`,
       role,
       fullName: `Test ${role}`,
-      departmentId: null,
+      departmentId,
     });
   }
 
@@ -661,6 +663,1165 @@ describe('Complaint Intake API Integration Tests (POST /api/v1/complaints)', () 
 
       // Verify compensating rollback: uploaded file was cleaned up from storage
       expect(mockStorage.delete).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('GET /api/v1/complaints/:id (Retrieve Complaint by ID)', () => {
+    const validComplaintId = '65f1b1b1b1b1b1b1b1b1b1b1';
+    const citizenId = 'usr-citizen-owner';
+    const deptId = '65f1a2a2a2a2a2a2a2a2a2a2';
+    const otherDeptId = '65f1a3a3a3a3a3a3a3a3a3a3';
+
+    const sampleComplaint = {
+      id: validComplaintId,
+      trackingNumber: 'CF-20261124-ABCD1234',
+      citizenId,
+      departmentId: deptId,
+      title: 'Broken streetlamp on 4th cross',
+      description: 'Streetlight has been flickering and completely off at night.',
+      category: 'STREETLIGHT',
+      severity: 'MEDIUM',
+      status: ComplaintStatus.SUBMITTED,
+      latitude: 12.9716,
+      longitude: 77.5946,
+      address: null,
+      wardNumber: null,
+      isDuplicate: false,
+      primaryComplaintId: null,
+      slaDeadline: null,
+      slaBreached: false,
+      isEscalated: false,
+      escalationLevel: null,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      media: [],
+      statusHistory: [],
+      assignments: [],
+    };
+
+    it('should retrieve complaint by ID successfully for the owner citizen', async () => {
+      const mockService = {
+        getComplaintById: vi.fn().mockResolvedValue(sampleComplaint),
+      };
+      ComplaintController.setService(mockService as any);
+
+      const token = getAccessToken(citizenId, Role.CITIZEN);
+      const res = await request(app)
+        .get(`/api/v1/complaints/${validComplaintId}`)
+        .set('Authorization', `Bearer ${token}`);
+
+      expect(res.status).toBe(200);
+      expect(res.body.success).toBe(true);
+      expect(res.body.data.id).toBe(validComplaintId);
+      expect(mockService.getComplaintById).toHaveBeenCalledWith(validComplaintId);
+    });
+
+    it('should reject request without Authorization header with 401 UNAUTHORIZED', async () => {
+      const res = await request(app).get(`/api/v1/complaints/${validComplaintId}`);
+      expect(res.status).toBe(401);
+      expect(res.body.success).toBe(false);
+      expect(res.body.error.code).toBe('UNAUTHORIZED');
+    });
+
+    it('should reject invalid complaint ID format with 400 VALIDATION_ERROR', async () => {
+      const token = getAccessToken(citizenId, Role.CITIZEN);
+      const res = await request(app)
+        .get('/api/v1/complaints/invalid-complaint-id')
+        .set('Authorization', `Bearer ${token}`);
+
+      expect(res.status).toBe(400);
+      expect(res.body.success).toBe(false);
+    });
+
+    it('should return 404 when complaint is not found in database', async () => {
+      const mockService = {
+        getComplaintById: vi.fn().mockResolvedValue(null),
+      };
+      ComplaintController.setService(mockService as any);
+
+      const token = getAccessToken(citizenId, Role.CITIZEN);
+      const res = await request(app)
+        .get(`/api/v1/complaints/${validComplaintId}`)
+        .set('Authorization', `Bearer ${token}`);
+
+      expect(res.status).toBe(404);
+      expect(res.body.success).toBe(false);
+      expect(res.body.error.code).toBe('COMPLAINT_NOT_FOUND');
+    });
+
+    it('should return 403 when a citizen attempts to access another citizen\'s complaint', async () => {
+      const mockService = {
+        getComplaintById: vi.fn().mockResolvedValue(sampleComplaint),
+      };
+      ComplaintController.setService(mockService as any);
+
+      const otherCitizenToken = getAccessToken('usr-other-citizen', Role.CITIZEN);
+      const res = await request(app)
+        .get(`/api/v1/complaints/${validComplaintId}`)
+        .set('Authorization', `Bearer ${otherCitizenToken}`);
+
+      expect(res.status).toBe(403);
+      expect(res.body.success).toBe(false);
+      expect(res.body.error.code).toBe('FORBIDDEN');
+    });
+
+    it('should return 403 when an authority attempts to access complaint from another department', async () => {
+      const mockService = {
+        getComplaintById: vi.fn().mockResolvedValue(sampleComplaint),
+      };
+      ComplaintController.setService(mockService as any);
+
+      const otherDeptAuthorityToken = getAccessToken('usr-other-auth', Role.AUTHORITY, otherDeptId);
+      const res = await request(app)
+        .get(`/api/v1/complaints/${validComplaintId}`)
+        .set('Authorization', `Bearer ${otherDeptAuthorityToken}`);
+
+      expect(res.status).toBe(403);
+      expect(res.body.success).toBe(false);
+      expect(res.body.error.code).toBe('FORBIDDEN');
+    });
+
+    it('should allow authority from the matching department to access complaint', async () => {
+      const mockService = {
+        getComplaintById: vi.fn().mockResolvedValue(sampleComplaint),
+      };
+      ComplaintController.setService(mockService as any);
+
+      const matchingAuthorityToken = getAccessToken('usr-match-auth', Role.AUTHORITY, deptId);
+      const res = await request(app)
+        .get(`/api/v1/complaints/${validComplaintId}`)
+        .set('Authorization', `Bearer ${matchingAuthorityToken}`);
+
+      expect(res.status).toBe(200);
+      expect(res.body.success).toBe(true);
+      expect(res.body.data.id).toBe(validComplaintId);
+    });
+
+    it('should allow admin to access any complaint regardless of department or owner', async () => {
+      const mockService = {
+        getComplaintById: vi.fn().mockResolvedValue(sampleComplaint),
+      };
+      ComplaintController.setService(mockService as any);
+
+      const adminToken = getAccessToken('usr-admin-super', Role.ADMIN);
+      const res = await request(app)
+        .get(`/api/v1/complaints/${validComplaintId}`)
+        .set('Authorization', `Bearer ${adminToken}`);
+
+      expect(res.status).toBe(200);
+      expect(res.body.success).toBe(true);
+    });
+  });
+
+  describe('GET /api/v1/complaints/tracking/:trackingNumber (Retrieve Complaint by Tracking Number)', () => {
+    const trackingNumber = 'CF-20261124-TRACK123';
+    const citizenId = 'usr-citizen-owner';
+    const deptId = '65f1a2a2a2a2a2a2a2a2a2a2';
+    const otherDeptId = '65f1a3a3a3a3a3a3a3a3a3a3';
+
+    const sampleComplaint = {
+      id: '65f1b1b1b1b1b1b1b1b1b1b1',
+      trackingNumber,
+      citizenId,
+      departmentId: deptId,
+      title: 'Pothole on 10th main',
+      description: 'Dangerous pothole near the school zone.',
+      category: 'ROAD_DAMAGE',
+      severity: 'HIGH',
+      status: ComplaintStatus.SUBMITTED,
+      latitude: 12.9716,
+      longitude: 77.5946,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      media: [],
+      statusHistory: [],
+      assignments: [],
+    };
+
+    it('should retrieve complaint by tracking number successfully for the owner citizen', async () => {
+      const mockService = {
+        getComplaintByTrackingNumber: vi.fn().mockResolvedValue(sampleComplaint),
+      };
+      ComplaintController.setService(mockService as any);
+
+      const token = getAccessToken(citizenId, Role.CITIZEN);
+      const res = await request(app)
+        .get(`/api/v1/complaints/tracking/${trackingNumber}`)
+        .set('Authorization', `Bearer ${token}`);
+
+      expect(res.status).toBe(200);
+      expect(res.body.success).toBe(true);
+      expect(res.body.data.trackingNumber).toBe(trackingNumber);
+    });
+
+    it('should return 401 when unauthenticated', async () => {
+      const res = await request(app).get(`/api/v1/complaints/tracking/${trackingNumber}`);
+      expect(res.status).toBe(401);
+      expect(res.body.error.code).toBe('UNAUTHORIZED');
+    });
+
+    it('should return 404 when tracking number is not found', async () => {
+      const mockService = {
+        getComplaintByTrackingNumber: vi.fn().mockResolvedValue(null),
+      };
+      ComplaintController.setService(mockService as any);
+
+      const token = getAccessToken(citizenId, Role.CITIZEN);
+      const res = await request(app)
+        .get('/api/v1/complaints/tracking/CF-20261124-99999999')
+        .set('Authorization', `Bearer ${token}`);
+
+      expect(res.status).toBe(404);
+      expect(res.body.error.code).toBe('COMPLAINT_NOT_FOUND');
+    });
+
+    it('should return 403 when a citizen attempts to view another citizen\'s complaint by tracking number', async () => {
+      const mockService = {
+        getComplaintByTrackingNumber: vi.fn().mockResolvedValue(sampleComplaint),
+      };
+      ComplaintController.setService(mockService as any);
+
+      const otherCitizenToken = getAccessToken('usr-other-citizen', Role.CITIZEN);
+      const res = await request(app)
+        .get(`/api/v1/complaints/tracking/${trackingNumber}`)
+        .set('Authorization', `Bearer ${otherCitizenToken}`);
+
+      expect(res.status).toBe(403);
+      expect(res.body.error.code).toBe('FORBIDDEN');
+    });
+
+    it('should allow authority from the matching department to view complaint by tracking number', async () => {
+      const mockService = {
+        getComplaintByTrackingNumber: vi.fn().mockResolvedValue(sampleComplaint),
+      };
+      ComplaintController.setService(mockService as any);
+
+      const authorityToken = getAccessToken('usr-auth', Role.AUTHORITY, deptId);
+      const res = await request(app)
+        .get(`/api/v1/complaints/tracking/${trackingNumber}`)
+        .set('Authorization', `Bearer ${authorityToken}`);
+
+      expect(res.status).toBe(200);
+      expect(res.body.data.trackingNumber).toBe(trackingNumber);
+    });
+
+    it('should return 403 when authority from another department attempts to view complaint by tracking number', async () => {
+      const mockService = {
+        getComplaintByTrackingNumber: vi.fn().mockResolvedValue(sampleComplaint),
+      };
+      ComplaintController.setService(mockService as any);
+
+      const otherAuthorityToken = getAccessToken('usr-auth-other', Role.AUTHORITY, otherDeptId);
+      const res = await request(app)
+        .get(`/api/v1/complaints/tracking/${trackingNumber}`)
+        .set('Authorization', `Bearer ${otherAuthorityToken}`);
+
+      expect(res.status).toBe(403);
+      expect(res.body.error.code).toBe('FORBIDDEN');
+    });
+  });
+
+  describe('GET /api/v1/complaints/citizen/me (List Citizen Complaints)', () => {
+    const citizenId = 'usr-citizen-me';
+
+    it('should list complaints submitted by the authenticated citizen with pagination metadata', async () => {
+      const mockComplaints = [
+        {
+          id: '65f1b1b1b1b1b1b1b1b1b1b1',
+          trackingNumber: 'CF-20261124-CITIZEN1',
+          citizenId,
+          title: 'Issue 1',
+          category: 'GARBAGE',
+          status: ComplaintStatus.SUBMITTED,
+        },
+      ];
+
+      const mockService = {
+        listCitizenComplaints: vi.fn().mockResolvedValue({
+          complaints: mockComplaints,
+          total: 1,
+          page: 1,
+          limit: 10,
+        }),
+      };
+      ComplaintController.setService(mockService as any);
+
+      const token = getAccessToken(citizenId, Role.CITIZEN);
+      const res = await request(app)
+        .get('/api/v1/complaints/citizen/me?page=1&limit=10')
+        .set('Authorization', `Bearer ${token}`);
+
+      expect(res.status).toBe(200);
+      expect(res.body.success).toBe(true);
+      expect(res.body.data).toHaveLength(1);
+      expect(res.body.meta).toMatchObject({
+        page: 1,
+        limit: 10,
+        total: 1,
+        totalPages: 1,
+      });
+      expect(mockService.listCitizenComplaints).toHaveBeenCalledWith(citizenId, {
+        page: 1,
+        limit: 10,
+        status: undefined,
+      });
+    });
+
+    it('should strictly use authenticated JWT citizenId even if arbitrary citizenId is passed in query', async () => {
+      const mockService = {
+        listCitizenComplaints: vi.fn().mockResolvedValue({
+          complaints: [],
+          total: 0,
+          page: 1,
+          limit: 10,
+        }),
+      };
+      ComplaintController.setService(mockService as any);
+
+      const token = getAccessToken(citizenId, Role.CITIZEN);
+      const res = await request(app)
+        .get('/api/v1/complaints/citizen/me?citizenId=victim-citizen-id')
+        .set('Authorization', `Bearer ${token}`);
+
+      expect(res.status).toBe(200);
+      expect(mockService.listCitizenComplaints).toHaveBeenCalledWith(citizenId, expect.anything());
+    });
+
+    it('should reject non-citizen role (e.g. WORKER) with 403 FORBIDDEN', async () => {
+      const workerToken = getAccessToken('usr-worker', Role.WORKER);
+      const res = await request(app)
+        .get('/api/v1/complaints/citizen/me')
+        .set('Authorization', `Bearer ${workerToken}`);
+
+      expect(res.status).toBe(403);
+      expect(res.body.error.code).toBe('FORBIDDEN');
+    });
+
+    it('should reject unauthenticated request with 401 UNAUTHORIZED', async () => {
+      const res = await request(app).get('/api/v1/complaints/citizen/me');
+      expect(res.status).toBe(401);
+      expect(res.body.error.code).toBe('UNAUTHORIZED');
+    });
+  });
+
+  describe('GET /api/v1/complaints/department/:departmentId (List Department Complaints)', () => {
+    const deptId = '65f1a2a2a2a2a2a2a2a2a2a2';
+    const otherDeptId = '65f1a3a3a3a3a3a3a3a3a3a3';
+
+    it('should list department complaints for authorized department authority', async () => {
+      const mockService = {
+        listDepartmentComplaints: vi.fn().mockResolvedValue({
+          complaints: [
+            {
+              id: '65f1b1b1b1b1b1b1b1b1b1b1',
+              trackingNumber: 'CF-20261124-DEPT1',
+              departmentId: deptId,
+              status: ComplaintStatus.ASSIGNED,
+            },
+          ],
+          total: 1,
+          page: 1,
+          limit: 10,
+        }),
+      };
+      ComplaintController.setService(mockService as any);
+
+      const token = getAccessToken('usr-dept-auth', Role.AUTHORITY, deptId);
+      const res = await request(app)
+        .get(`/api/v1/complaints/department/${deptId}?page=1&limit=10`)
+        .set('Authorization', `Bearer ${token}`);
+
+      expect(res.status).toBe(200);
+      expect(res.body.success).toBe(true);
+      expect(res.body.data).toHaveLength(1);
+      expect(mockService.listDepartmentComplaints).toHaveBeenCalledWith(deptId, {
+        page: 1,
+        limit: 10,
+        status: undefined,
+      });
+    });
+
+    it('should return 403 when authority attempts to view complaints for another department', async () => {
+      const token = getAccessToken('usr-other-auth', Role.AUTHORITY, otherDeptId);
+      const res = await request(app)
+        .get(`/api/v1/complaints/department/${deptId}`)
+        .set('Authorization', `Bearer ${token}`);
+
+      expect(res.status).toBe(403);
+      expect(res.body.error.code).toBe('FORBIDDEN');
+    });
+
+    it('should allow admin to list complaints for any department', async () => {
+      const mockService = {
+        listDepartmentComplaints: vi.fn().mockResolvedValue({
+          complaints: [],
+          total: 0,
+          page: 1,
+          limit: 10,
+        }),
+      };
+      ComplaintController.setService(mockService as any);
+
+      const adminToken = getAccessToken('usr-admin', Role.ADMIN);
+      const res = await request(app)
+        .get(`/api/v1/complaints/department/${deptId}`)
+        .set('Authorization', `Bearer ${adminToken}`);
+
+      expect(res.status).toBe(200);
+      expect(res.body.success).toBe(true);
+    });
+
+    it('should reject citizen access to department complaints with 403 FORBIDDEN', async () => {
+      const citizenToken = getAccessToken('usr-citizen', Role.CITIZEN);
+      const res = await request(app)
+        .get(`/api/v1/complaints/department/${deptId}`)
+        .set('Authorization', `Bearer ${citizenToken}`);
+
+      expect(res.status).toBe(403);
+      expect(res.body.error.code).toBe('FORBIDDEN');
+    });
+
+    it('should reject invalid departmentId format with 400 VALIDATION_ERROR', async () => {
+      const adminToken = getAccessToken('usr-admin', Role.ADMIN);
+      const res = await request(app)
+        .get('/api/v1/complaints/department/invalid-dept-id')
+        .set('Authorization', `Bearer ${adminToken}`);
+
+      expect(res.status).toBe(400);
+      expect(res.body.success).toBe(false);
+    });
+  });
+
+  describe('PATCH /api/v1/complaints/:id/status (Update Complaint Status)', () => {
+    const validComplaintId = '65f1b1b1b1b1b1b1b1b1b1b1';
+    const deptId = '65f1a2a2a2a2a2a2a2a2a2a2';
+    const otherDeptId = '65f1a3a3a3a3a3a3a3a3a3a3';
+
+    it('should update complaint status successfully by authorized authority', async () => {
+      const mockService = {
+        getComplaintById: vi.fn().mockResolvedValue({
+          id: validComplaintId,
+          departmentId: deptId,
+          status: ComplaintStatus.PENDING_REVIEW,
+        }),
+        updateComplaintStatus: vi.fn().mockResolvedValue({
+          id: validComplaintId,
+          status: ComplaintStatus.IN_PROGRESS,
+        }),
+      };
+      ComplaintController.setService(mockService as any);
+
+      const authUserId = 'usr-auth-1';
+      const token = getAccessToken(authUserId, Role.AUTHORITY, deptId);
+      const res = await request(app)
+        .patch(`/api/v1/complaints/${validComplaintId}/status`)
+        .set('Authorization', `Bearer ${token}`)
+        .send({
+          status: ComplaintStatus.IN_PROGRESS,
+          comment: 'Work has begun on site',
+        });
+
+      expect(res.status).toBe(200);
+      expect(res.body.success).toBe(true);
+      expect(res.body.data.status).toBe(ComplaintStatus.IN_PROGRESS);
+      expect(mockService.updateComplaintStatus).toHaveBeenCalledWith(
+        validComplaintId,
+        ComplaintStatus.IN_PROGRESS,
+        {
+          actorId: authUserId,
+          actorRole: Role.AUTHORITY,
+          actorDepartmentId: deptId,
+          comment: 'Work has begun on site',
+        }
+      );
+    });
+
+    it('should reject invalid status transition with 400 when service throws ValidationError', async () => {
+      const mockService = {
+        getComplaintById: vi.fn().mockResolvedValue({
+          id: validComplaintId,
+          departmentId: deptId,
+          status: ComplaintStatus.RESOLVED,
+        }),
+        updateComplaintStatus: vi.fn().mockRejectedValue(
+          new ValidationError('Invalid status transition from RESOLVED to SUBMITTED')
+        ),
+      };
+      ComplaintController.setService(mockService as any);
+
+      const token = getAccessToken('usr-auth-1', Role.AUTHORITY, deptId);
+      const res = await request(app)
+        .patch(`/api/v1/complaints/${validComplaintId}/status`)
+        .set('Authorization', `Bearer ${token}`)
+        .send({ status: ComplaintStatus.SUBMITTED });
+
+      expect(res.status).toBe(400);
+      expect(res.body.success).toBe(false);
+      expect(res.body.error.code).toBe('VALIDATION_ERROR');
+    });
+
+    it('should return 409 CONCURRENT_STATUS_MODIFICATION on optimistic concurrency conflict', async () => {
+      const mockService = {
+        getComplaintById: vi.fn().mockResolvedValue({
+          id: validComplaintId,
+          departmentId: deptId,
+          status: ComplaintStatus.PENDING_REVIEW,
+        }),
+        updateComplaintStatus: vi.fn().mockRejectedValue(
+          new ConflictError(
+            'Complaint status has been concurrently modified. Please refresh and retry.',
+            'CONCURRENT_STATUS_MODIFICATION'
+          )
+        ),
+      };
+      ComplaintController.setService(mockService as any);
+
+      const token = getAccessToken('usr-auth-1', Role.AUTHORITY, deptId);
+      const res = await request(app)
+        .patch(`/api/v1/complaints/${validComplaintId}/status`)
+        .set('Authorization', `Bearer ${token}`)
+        .send({ status: ComplaintStatus.IN_PROGRESS });
+
+      expect(res.status).toBe(409);
+      expect(res.body.success).toBe(false);
+      expect(res.body.error.code).toBe('CONCURRENT_STATUS_MODIFICATION');
+    });
+
+    it('should return 403 when authority attempts to update complaint belonging to another department', async () => {
+      const mockService = {
+        getComplaintById: vi.fn().mockResolvedValue({
+          id: validComplaintId,
+          departmentId: deptId,
+          status: ComplaintStatus.PENDING_REVIEW,
+        }),
+      };
+      ComplaintController.setService(mockService as any);
+
+      const otherAuthToken = getAccessToken('usr-other-auth', Role.AUTHORITY, otherDeptId);
+      const res = await request(app)
+        .patch(`/api/v1/complaints/${validComplaintId}/status`)
+        .set('Authorization', `Bearer ${otherAuthToken}`)
+        .send({ status: ComplaintStatus.IN_PROGRESS });
+
+      expect(res.status).toBe(403);
+      expect(res.body.error.code).toBe('FORBIDDEN');
+    });
+
+    it('should reject status update from CITIZEN role with 403 FORBIDDEN', async () => {
+      const citizenToken = getAccessToken('usr-citizen', Role.CITIZEN);
+      const res = await request(app)
+        .patch(`/api/v1/complaints/${validComplaintId}/status`)
+        .set('Authorization', `Bearer ${citizenToken}`)
+        .send({ status: ComplaintStatus.IN_PROGRESS });
+
+      expect(res.status).toBe(403);
+      expect(res.body.error.code).toBe('FORBIDDEN');
+    });
+  });
+
+  describe('POST /api/v1/complaints/:id/assign (Assign Worker)', () => {
+    const validComplaintId = '65f1b1b1b1b1b1b1b1b1b1b1';
+    const workerId = '65f1c1c1c1c1c1c1c1c1c1c1';
+    const deptId = '65f1a2a2a2a2a2a2a2a2a2a2';
+    const otherDeptId = '65f1a3a3a3a3a3a3a3a3a3a3';
+
+    it('should assign worker successfully by authorized authority', async () => {
+      const mockService = {
+        getComplaintById: vi.fn().mockResolvedValue({
+          id: validComplaintId,
+          departmentId: deptId,
+          status: ComplaintStatus.PENDING_REVIEW,
+        }),
+        assignComplaint: vi.fn().mockResolvedValue({
+          id: validComplaintId,
+          status: ComplaintStatus.ASSIGNED,
+          departmentId: deptId,
+        }),
+      };
+      ComplaintController.setService(mockService as any);
+
+      const authUserId = 'usr-auth-assign';
+      const token = getAccessToken(authUserId, Role.AUTHORITY, deptId);
+      const res = await request(app)
+        .post(`/api/v1/complaints/${validComplaintId}/assign`)
+        .set('Authorization', `Bearer ${token}`)
+        .send({
+          workerId,
+          departmentId: deptId,
+          notes: 'Urgent pothole repair',
+        });
+
+      expect(res.status).toBe(200);
+      expect(res.body.success).toBe(true);
+      expect(res.body.data.status).toBe(ComplaintStatus.ASSIGNED);
+      expect(mockService.assignComplaint).toHaveBeenCalledWith(validComplaintId, {
+        workerId,
+        assignedById: authUserId,
+        departmentId: deptId,
+        notes: 'Urgent pothole repair',
+      });
+    });
+
+    it('should reject worker assignment when department is missing with 400 DEPARTMENT_REQUIRED_FOR_ASSIGNMENT', async () => {
+      const mockService = {
+        getComplaintById: vi.fn().mockResolvedValue({
+          id: validComplaintId,
+          departmentId: null,
+          status: ComplaintStatus.PENDING_REVIEW,
+        }),
+        assignComplaint: vi.fn().mockRejectedValue(
+          new ValidationError(
+            'A target department is mandatory when assigning a complaint. Provide departmentId in assignment or assign to complaint first.',
+            'DEPARTMENT_REQUIRED_FOR_ASSIGNMENT'
+          )
+        ),
+      };
+      ComplaintController.setService(mockService as any);
+
+      const token = getAccessToken('usr-admin', Role.ADMIN);
+      const res = await request(app)
+        .post(`/api/v1/complaints/${validComplaintId}/assign`)
+        .set('Authorization', `Bearer ${token}`)
+        .send({ workerId });
+
+      expect(res.status).toBe(400);
+      expect(res.body.error.code).toBe('DEPARTMENT_REQUIRED_FOR_ASSIGNMENT');
+    });
+
+    it('should reject assignment from CITIZEN role with 403 FORBIDDEN', async () => {
+      const citizenToken = getAccessToken('usr-citizen', Role.CITIZEN);
+      const res = await request(app)
+        .post(`/api/v1/complaints/${validComplaintId}/assign`)
+        .set('Authorization', `Bearer ${citizenToken}`)
+        .send({ workerId });
+
+      expect(res.status).toBe(403);
+      expect(res.body.error.code).toBe('FORBIDDEN');
+    });
+
+    it('should reject assignment when authority belongs to another department with 403 FORBIDDEN', async () => {
+      const mockService = {
+        getComplaintById: vi.fn().mockResolvedValue({
+          id: validComplaintId,
+          departmentId: deptId,
+          status: ComplaintStatus.PENDING_REVIEW,
+        }),
+      };
+      ComplaintController.setService(mockService as any);
+
+      const otherAuthToken = getAccessToken('usr-other-auth', Role.AUTHORITY, otherDeptId);
+      const res = await request(app)
+        .post(`/api/v1/complaints/${validComplaintId}/assign`)
+        .set('Authorization', `Bearer ${otherAuthToken}`)
+        .send({ workerId, departmentId: deptId });
+
+      expect(res.status).toBe(403);
+      expect(res.body.error.code).toBe('FORBIDDEN');
+    });
+  });
+
+  describe('POST /api/v1/complaints/:id/duplicate (Mark Complaint as Duplicate)', () => {
+    const validComplaintId = '65f1b1b1b1b1b1b1b1b1b1b1';
+    const primaryComplaintId = '65f1d1d1d1d1d1d1d1d1d1d1';
+    const deptId = '65f1a2a2a2a2a2a2a2a2a2a2';
+    const otherDeptId = '65f1a3a3a3a3a3a3a3a3a3a3';
+
+    it('should mark complaint as duplicate successfully by authorized authority', async () => {
+      const mockService = {
+        getComplaintById: vi.fn().mockResolvedValue({
+          id: validComplaintId,
+          departmentId: deptId,
+          status: ComplaintStatus.PENDING_REVIEW,
+        }),
+        markAsDuplicate: vi.fn().mockResolvedValue({
+          id: validComplaintId,
+          isDuplicate: true,
+          primaryComplaintId,
+          status: ComplaintStatus.REJECTED,
+        }),
+      };
+      ComplaintController.setService(mockService as any);
+
+      const authUserId = 'usr-auth-dup';
+      const token = getAccessToken(authUserId, Role.AUTHORITY, deptId);
+      const res = await request(app)
+        .post(`/api/v1/complaints/${validComplaintId}/duplicate`)
+        .set('Authorization', `Bearer ${token}`)
+        .send({ primaryComplaintId });
+
+      expect(res.status).toBe(200);
+      expect(res.body.success).toBe(true);
+      expect(res.body.data.isDuplicate).toBe(true);
+      expect(res.body.data.primaryComplaintId).toBe(primaryComplaintId);
+      expect(res.body.data.status).toBe(ComplaintStatus.REJECTED);
+      expect(mockService.markAsDuplicate).toHaveBeenCalledWith(
+        validComplaintId,
+        primaryComplaintId,
+        {
+          actorId: authUserId,
+          actorRole: Role.AUTHORITY,
+          actorDepartmentId: deptId,
+        }
+      );
+    });
+
+    it('should reject duplicate chaining with 400 DUPLICATE_CHAINING_NOT_ALLOWED', async () => {
+      const mockService = {
+        getComplaintById: vi.fn().mockResolvedValue({
+          id: validComplaintId,
+          departmentId: deptId,
+          status: ComplaintStatus.PENDING_REVIEW,
+        }),
+        markAsDuplicate: vi.fn().mockRejectedValue(
+          new ValidationError(
+            'Cannot link to a primary complaint that is already marked as a duplicate',
+            'DUPLICATE_CHAINING_NOT_ALLOWED'
+          )
+        ),
+      };
+      ComplaintController.setService(mockService as any);
+
+      const token = getAccessToken('usr-auth', Role.AUTHORITY, deptId);
+      const res = await request(app)
+        .post(`/api/v1/complaints/${validComplaintId}/duplicate`)
+        .set('Authorization', `Bearer ${token}`)
+        .send({ primaryComplaintId });
+
+      expect(res.status).toBe(400);
+      expect(res.body.error.code).toBe('DUPLICATE_CHAINING_NOT_ALLOWED');
+    });
+
+    it('should return 409 CONCURRENT_PRIMARY_MODIFICATION on concurrent duplicate conflict', async () => {
+      const mockService = {
+        getComplaintById: vi.fn().mockResolvedValue({
+          id: validComplaintId,
+          departmentId: deptId,
+          status: ComplaintStatus.PENDING_REVIEW,
+        }),
+        markAsDuplicate: vi.fn().mockRejectedValue(
+          new ConflictError(
+            'Primary complaint has been concurrently modified or marked as a duplicate.',
+            'CONCURRENT_PRIMARY_MODIFICATION'
+          )
+        ),
+      };
+      ComplaintController.setService(mockService as any);
+
+      const token = getAccessToken('usr-auth', Role.AUTHORITY, deptId);
+      const res = await request(app)
+        .post(`/api/v1/complaints/${validComplaintId}/duplicate`)
+        .set('Authorization', `Bearer ${token}`)
+        .send({ primaryComplaintId });
+
+      expect(res.status).toBe(409);
+      expect(res.body.error.code).toBe('CONCURRENT_PRIMARY_MODIFICATION');
+    });
+
+    it('should reject duplicate marking from CITIZEN role with 403 FORBIDDEN', async () => {
+      const citizenToken = getAccessToken('usr-citizen', Role.CITIZEN);
+      const res = await request(app)
+        .post(`/api/v1/complaints/${validComplaintId}/duplicate`)
+        .set('Authorization', `Bearer ${citizenToken}`)
+        .send({ primaryComplaintId });
+
+      expect(res.status).toBe(403);
+      expect(res.body.error.code).toBe('FORBIDDEN');
+    });
+
+    it('should return 403 when authority attempts duplicate marking on another department\'s complaint', async () => {
+      const mockService = {
+        getComplaintById: vi.fn().mockResolvedValue({
+          id: validComplaintId,
+          departmentId: deptId,
+          status: ComplaintStatus.PENDING_REVIEW,
+        }),
+      };
+      ComplaintController.setService(mockService as any);
+
+      const otherAuthToken = getAccessToken('usr-other-auth', Role.AUTHORITY, otherDeptId);
+      const res = await request(app)
+        .post(`/api/v1/complaints/${validComplaintId}/duplicate`)
+        .set('Authorization', `Bearer ${otherAuthToken}`)
+        .send({ primaryComplaintId });
+
+      expect(res.status).toBe(403);
+      expect(res.body.error.code).toBe('FORBIDDEN');
+    });
+  });
+
+  describe('M4A Hardening — Security & Authorization Regressions', () => {
+    const validComplaintId = '65f1b1b1b1b1b1b1b1b1b1b1';
+    const deptId = '65f1a2a2a2a2a2a2a2a2a2a2';
+    const otherDeptId = '65f1a3a3a3a3a3a3a3a3a3a3';
+    const workerAId = '65f1w1w1w1w1w1w1w1w1w1w1';
+    const workerBId = '65f1w2w2w2w2w2w2w2w2w2w2';
+    const primaryId = '65f1d1d1d1d1d1d1d1d1d1d1';
+    const trackingNum = 'CF-20261124-ABCDEFGH';
+
+    // 1. Worker A cannot update Worker B's complaint
+    it('1. should return 403 when Worker A attempts to update status on a complaint assigned to Worker B', async () => {
+      const mockService = {
+        getComplaintById: vi.fn().mockResolvedValue({
+          id: validComplaintId,
+          departmentId: deptId,
+          status: ComplaintStatus.ASSIGNED,
+          assignments: [
+            { workerId: workerBId, isActive: true },
+          ],
+        }),
+      };
+      ComplaintController.setService(mockService as any);
+
+      const workerAToken = getAccessToken(workerAId, Role.WORKER, deptId);
+      const res = await request(app)
+        .patch(`/api/v1/complaints/${validComplaintId}/status`)
+        .set('Authorization', `Bearer ${workerAToken}`)
+        .send({ status: ComplaintStatus.IN_PROGRESS });
+
+      expect(res.status).toBe(403);
+      expect(res.body.error.code).toBe('FORBIDDEN');
+    });
+
+    // 2. Worker cannot update an unassigned complaint
+    it('2. should return 403 when a worker attempts to update status on an unassigned complaint', async () => {
+      const mockService = {
+        getComplaintById: vi.fn().mockResolvedValue({
+          id: validComplaintId,
+          departmentId: deptId,
+          status: ComplaintStatus.PENDING_REVIEW,
+          assignments: [],
+        }),
+      };
+      ComplaintController.setService(mockService as any);
+
+      const workerToken = getAccessToken(workerAId, Role.WORKER, deptId);
+      const res = await request(app)
+        .patch(`/api/v1/complaints/${validComplaintId}/status`)
+        .set('Authorization', `Bearer ${workerToken}`)
+        .send({ status: ComplaintStatus.IN_PROGRESS });
+
+      expect(res.status).toBe(403);
+      expect(res.body.error.code).toBe('FORBIDDEN');
+    });
+
+    // 3. Worker cannot update a complaint with an inactive assignment
+    it('3. should return 403 when a worker attempts to update status with an inactive/superseded assignment', async () => {
+      const mockService = {
+        getComplaintById: vi.fn().mockResolvedValue({
+          id: validComplaintId,
+          departmentId: deptId,
+          status: ComplaintStatus.ASSIGNED,
+          assignments: [
+            { workerId: workerAId, isActive: false },
+          ],
+        }),
+      };
+      ComplaintController.setService(mockService as any);
+
+      const workerToken = getAccessToken(workerAId, Role.WORKER, deptId);
+      const res = await request(app)
+        .patch(`/api/v1/complaints/${validComplaintId}/status`)
+        .set('Authorization', `Bearer ${workerToken}`)
+        .send({ status: ComplaintStatus.IN_PROGRESS });
+
+      expect(res.status).toBe(403);
+      expect(res.body.error.code).toBe('FORBIDDEN');
+    });
+
+    // 4. Worker cannot read an unassigned complaint in their department
+    it('4. should return 403 when a worker attempts to read an unassigned complaint in their department', async () => {
+      const mockService = {
+        getComplaintById: vi.fn().mockResolvedValue({
+          id: validComplaintId,
+          departmentId: deptId,
+          assignments: [],
+        }),
+      };
+      ComplaintController.setService(mockService as any);
+
+      const workerToken = getAccessToken(workerAId, Role.WORKER, deptId);
+      const res = await request(app)
+        .get(`/api/v1/complaints/${validComplaintId}`)
+        .set('Authorization', `Bearer ${workerToken}`);
+
+      expect(res.status).toBe(403);
+      expect(res.body.error.code).toBe('FORBIDDEN');
+    });
+
+    // 5. Worker cannot read another worker's complaint by ID
+    it('5. should return 403 when a worker attempts to read a complaint assigned to another worker by ID', async () => {
+      const mockService = {
+        getComplaintById: vi.fn().mockResolvedValue({
+          id: validComplaintId,
+          departmentId: deptId,
+          assignments: [
+            { workerId: workerBId, isActive: true },
+          ],
+        }),
+      };
+      ComplaintController.setService(mockService as any);
+
+      const workerToken = getAccessToken(workerAId, Role.WORKER, deptId);
+      const res = await request(app)
+        .get(`/api/v1/complaints/${validComplaintId}`)
+        .set('Authorization', `Bearer ${workerToken}`);
+
+      expect(res.status).toBe(403);
+      expect(res.body.error.code).toBe('FORBIDDEN');
+    });
+
+    // 6. Worker cannot read another worker's complaint by tracking number
+    it('6. should return 403 when a worker attempts to read a complaint assigned to another worker by tracking number', async () => {
+      const mockService = {
+        getComplaintByTrackingNumber: vi.fn().mockResolvedValue({
+          id: validComplaintId,
+          trackingNumber: trackingNum,
+          departmentId: deptId,
+          assignments: [
+            { workerId: workerBId, isActive: true },
+          ],
+        }),
+      };
+      ComplaintController.setService(mockService as any);
+
+      const workerToken = getAccessToken(workerAId, Role.WORKER, deptId);
+      const res = await request(app)
+        .get(`/api/v1/complaints/tracking/${trackingNum}`)
+        .set('Authorization', `Bearer ${workerToken}`);
+
+      expect(res.status).toBe(403);
+      expect(res.body.error.code).toBe('FORBIDDEN');
+    });
+
+    // 7. Worker cannot access another department's complaint
+    it('7. should return 403 when a worker attempts to access another department\'s complaint even if assigned', async () => {
+      const mockService = {
+        getComplaintById: vi.fn().mockResolvedValue({
+          id: validComplaintId,
+          departmentId: otherDeptId,
+          assignments: [
+            { workerId: workerAId, isActive: true },
+          ],
+        }),
+      };
+      ComplaintController.setService(mockService as any);
+
+      const workerToken = getAccessToken(workerAId, Role.WORKER, deptId);
+      const res = await request(app)
+        .get(`/api/v1/complaints/${validComplaintId}`)
+        .set('Authorization', `Bearer ${workerToken}`);
+
+      expect(res.status).toBe(403);
+      expect(res.body.error.code).toBe('FORBIDDEN');
+    });
+
+    // 8. Authority cannot access a department-less complaint
+    it('8. should return 403 when an authority attempts to read a department-less complaint by ID or tracking', async () => {
+      const mockService = {
+        getComplaintById: vi.fn().mockResolvedValue({
+          id: validComplaintId,
+          departmentId: null,
+        }),
+        getComplaintByTrackingNumber: vi.fn().mockResolvedValue({
+          id: validComplaintId,
+          trackingNumber: trackingNum,
+          departmentId: null,
+        }),
+      };
+      ComplaintController.setService(mockService as any);
+
+      const authToken = getAccessToken('usr-auth', Role.AUTHORITY, deptId);
+      const resId = await request(app)
+        .get(`/api/v1/complaints/${validComplaintId}`)
+        .set('Authorization', `Bearer ${authToken}`);
+      expect(resId.status).toBe(403);
+      expect(resId.body.error.code).toBe('FORBIDDEN');
+
+      const resTrack = await request(app)
+        .get(`/api/v1/complaints/tracking/${trackingNum}`)
+        .set('Authorization', `Bearer ${authToken}`);
+      expect(resTrack.status).toBe(403);
+      expect(resTrack.body.error.code).toBe('FORBIDDEN');
+    });
+
+    // 9. Authority cannot update a department-less complaint
+    it('9. should return 403 when an authority attempts to update a department-less complaint', async () => {
+      const mockService = {
+        getComplaintById: vi.fn().mockResolvedValue({
+          id: validComplaintId,
+          departmentId: null,
+          status: ComplaintStatus.SUBMITTED,
+        }),
+      };
+      ComplaintController.setService(mockService as any);
+
+      const authToken = getAccessToken('usr-auth', Role.AUTHORITY, deptId);
+      const res = await request(app)
+        .patch(`/api/v1/complaints/${validComplaintId}/status`)
+        .set('Authorization', `Bearer ${authToken}`)
+        .send({ status: ComplaintStatus.PENDING_REVIEW });
+
+      expect(res.status).toBe(403);
+      expect(res.body.error.code).toBe('FORBIDDEN');
+    });
+
+    // 10. Authority cannot mark a department-less complaint as duplicate
+    it('10. should return 403 when an authority attempts to mark a department-less complaint as duplicate', async () => {
+      const mockService = {
+        getComplaintById: vi.fn().mockImplementation((id: string) => {
+          if (id === validComplaintId) {
+            return Promise.resolve({ id: validComplaintId, departmentId: null });
+          }
+          return Promise.resolve({ id: primaryId, departmentId: deptId });
+        }),
+      };
+      ComplaintController.setService(mockService as any);
+
+      const authToken = getAccessToken('usr-auth', Role.AUTHORITY, deptId);
+      const res = await request(app)
+        .post(`/api/v1/complaints/${validComplaintId}/duplicate`)
+        .set('Authorization', `Bearer ${authToken}`)
+        .send({ primaryComplaintId: primaryId });
+
+      expect(res.status).toBe(403);
+      expect(res.body.error.code).toBe('FORBIDDEN');
+    });
+
+    // 11. Authority cannot link a complaint to a primary complaint in another department
+    it('11. should return 403 when an authority attempts to link duplicate to primary in another department', async () => {
+      const mockService = {
+        getComplaintById: vi.fn().mockImplementation((id: string) => {
+          if (id === validComplaintId) {
+            return Promise.resolve({ id: validComplaintId, departmentId: deptId });
+          }
+          return Promise.resolve({ id: primaryId, departmentId: otherDeptId });
+        }),
+      };
+      ComplaintController.setService(mockService as any);
+
+      const authToken = getAccessToken('usr-auth', Role.AUTHORITY, deptId);
+      const res = await request(app)
+        .post(`/api/v1/complaints/${validComplaintId}/duplicate`)
+        .set('Authorization', `Bearer ${authToken}`)
+        .send({ primaryComplaintId: primaryId });
+
+      expect(res.status).toBe(403);
+      expect(res.body.error.code).toBe('FORBIDDEN');
+    });
+
+    // 12. Admin retains intended cross-department permissions
+    it('12. should allow admin to read, update, and mark cross-department duplicates', async () => {
+      const mockService = {
+        getComplaintById: vi.fn().mockImplementation((id: string) => {
+          return Promise.resolve({
+            id,
+            departmentId: id === validComplaintId ? deptId : otherDeptId,
+            status: ComplaintStatus.ASSIGNED,
+          });
+        }),
+        updateComplaintStatus: vi.fn().mockResolvedValue({ id: validComplaintId, status: ComplaintStatus.IN_PROGRESS }),
+        markAsDuplicate: vi.fn().mockResolvedValue({ id: validComplaintId, isDuplicate: true }),
+      };
+      ComplaintController.setService(mockService as any);
+
+      const adminToken = getAccessToken('usr-admin', Role.ADMIN);
+
+      // Read unrouted or other department complaint
+      const readRes = await request(app)
+        .get(`/api/v1/complaints/${validComplaintId}`)
+        .set('Authorization', `Bearer ${adminToken}`);
+      expect(readRes.status).toBe(200);
+
+      // Update status
+      const updateRes = await request(app)
+        .patch(`/api/v1/complaints/${validComplaintId}/status`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ status: ComplaintStatus.IN_PROGRESS });
+      expect(updateRes.status).toBe(200);
+
+      // Mark duplicate cross-department
+      const dupRes = await request(app)
+        .post(`/api/v1/complaints/${validComplaintId}/duplicate`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ primaryComplaintId: primaryId });
+      expect(dupRes.status).toBe(200);
+    });
+
+    // 13. Citizen ownership restrictions remain intact
+    it('13. should allow citizen to view own complaint but reject access to another citizen complaint', async () => {
+      const ownCitizenId = 'usr-citizen-owner';
+      const mockService = {
+        getComplaintById: vi.fn().mockResolvedValue({
+          id: validComplaintId,
+          citizenId: ownCitizenId,
+        }),
+      };
+      ComplaintController.setService(mockService as any);
+
+      const ownerToken = getAccessToken(ownCitizenId, Role.CITIZEN);
+      const otherToken = getAccessToken('usr-other-citizen', Role.CITIZEN);
+
+      const ownRes = await request(app)
+        .get(`/api/v1/complaints/${validComplaintId}`)
+        .set('Authorization', `Bearer ${ownerToken}`);
+      expect(ownRes.status).toBe(200);
+
+      const otherRes = await request(app)
+        .get(`/api/v1/complaints/${validComplaintId}`)
+        .set('Authorization', `Bearer ${otherToken}`);
+      expect(otherRes.status).toBe(403);
+      expect(otherRes.body.error.code).toBe('FORBIDDEN');
+    });
+
+    // 14. Inactive user access is rejected by requireActiveUser
+    it('14. should reject deactivated user with 403 ACCOUNT_DEACTIVATED via requireActiveUser', async () => {
+      const inactiveUserId = '65f1a9a9a9a9a9a9a9a9a9a9';
+      vi.mocked(UserModel.findById).mockReturnValue({
+        select: vi.fn().mockReturnValue({
+          lean: vi.fn().mockResolvedValue({ _id: inactiveUserId, isActive: false }),
+        }),
+      } as any);
+
+      const token = getAccessToken(inactiveUserId, Role.CITIZEN);
+      const res = await request(app)
+        .get('/api/v1/complaints/citizen/me')
+        .set('Authorization', `Bearer ${token}`);
+
+      expect(res.status).toBe(403);
+      expect(res.body.error.code).toBe('ACCOUNT_DEACTIVATED');
+    });
+
+    // 15. Tracking number validation rejects malformed values
+    it('15. should reject tracking numbers with invalid format or illegal characters', async () => {
+      const token = getAccessToken('usr-citizen', Role.CITIZEN);
+
+      // Invalid prefix
+      const res1 = await request(app)
+        .get('/api/v1/complaints/tracking/XX-20261124-ABCDEFGH')
+        .set('Authorization', `Bearer ${token}`);
+      expect(res1.status).toBe(400);
+      expect(res1.body.error.code).toBe('VALIDATION_ERROR');
+
+      // Invalid date segment length
+      const res2 = await request(app)
+        .get('/api/v1/complaints/tracking/CF-202611-ABCDEFGH')
+        .set('Authorization', `Bearer ${token}`);
+      expect(res2.status).toBe(400);
+      expect(res2.body.error.code).toBe('VALIDATION_ERROR');
+
+      // Illegal characters (I, L, O, U)
+      const res3 = await request(app)
+        .get('/api/v1/complaints/tracking/CF-20261124-ABCDEILU')
+        .set('Authorization', `Bearer ${token}`);
+      expect(res3.status).toBe(400);
+      expect(res3.body.error.code).toBe('VALIDATION_ERROR');
+
+      // Invalid suffix length (too short)
+      const res4 = await request(app)
+        .get('/api/v1/complaints/tracking/CF-20261124-SHORT')
+        .set('Authorization', `Bearer ${token}`);
+      expect(res4.status).toBe(400);
+      expect(res4.body.error.code).toBe('VALIDATION_ERROR');
     });
   });
 });

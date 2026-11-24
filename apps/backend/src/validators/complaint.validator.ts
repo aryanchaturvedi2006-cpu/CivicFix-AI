@@ -1,5 +1,7 @@
 import { z } from 'zod';
-import { ComplaintCategory } from '../constants/status.js';
+import mongoose from 'mongoose';
+import { ComplaintCategory, ComplaintStatus } from '../constants/status.js';
+import { isValidTrackingNumber } from '../utils/tracking.util.js';
 
 /**
  * Preprocessor and validator for geographic coordinates (latitude and longitude).
@@ -83,3 +85,151 @@ export const submitComplaintSchema = {
 };
 
 export type SubmitComplaintInput = z.infer<typeof submitComplaintBody>;
+
+/**
+ * Validation schema for GET /api/v1/complaints/:id
+ */
+export const getComplaintByIdSchema = {
+  params: z.object({
+    id: z
+      .string({ required_error: 'Complaint ID is required' })
+      .trim()
+      .refine((val) => mongoose.Types.ObjectId.isValid(val), {
+        message: 'Invalid complaint ID format',
+      }),
+  }),
+};
+
+/**
+ * Validation schema for GET /api/v1/complaints/tracking/:trackingNumber
+ */
+export const getComplaintByTrackingSchema = {
+  params: z.object({
+    trackingNumber: z
+      .string({ required_error: 'Tracking number is required' })
+      .trim()
+      .refine((val) => isValidTrackingNumber(val), {
+        message: 'Invalid tracking number format. Expected format: CF-YYYYMMDD-XXXXXXXX with valid Crockford Base32 characters.',
+      }),
+  }),
+};
+
+/**
+ * Validation schema for GET /api/v1/complaints/citizen/me
+ */
+export const listCitizenComplaintsSchema = {
+  query: z.object({
+    page: z.coerce.number().int().min(1).default(1),
+    limit: z.coerce.number().int().min(1).max(100).default(10),
+    status: z
+      .nativeEnum(ComplaintStatus, {
+        errorMap: () => ({ message: 'Invalid complaint status' }),
+      })
+      .optional(),
+  }),
+};
+
+/**
+ * Validation schema for GET /api/v1/complaints/department/:departmentId
+ */
+export const listDepartmentComplaintsSchema = {
+  params: z.object({
+    departmentId: z
+      .string({ required_error: 'Department ID is required' })
+      .trim()
+      .refine((val) => mongoose.Types.ObjectId.isValid(val), {
+        message: 'Invalid department ID format',
+      }),
+  }),
+  query: z.object({
+    page: z.coerce.number().int().min(1).default(1),
+    limit: z.coerce.number().int().min(1).max(100).default(10),
+    status: z
+      .nativeEnum(ComplaintStatus, {
+        errorMap: () => ({ message: 'Invalid complaint status' }),
+      })
+      .optional(),
+  }),
+};
+
+/**
+ * Validation schema for PATCH /api/v1/complaints/:id/status
+ */
+export const updateComplaintStatusSchema = {
+  params: z.object({
+    id: z
+      .string({ required_error: 'Complaint ID is required' })
+      .trim()
+      .refine((val) => mongoose.Types.ObjectId.isValid(val), {
+        message: 'Invalid complaint ID format',
+      }),
+  }),
+  body: z.object({
+    status: z.nativeEnum(ComplaintStatus, {
+      errorMap: () => ({ message: 'Invalid complaint status' }),
+    }),
+    comment: z
+      .string()
+      .trim()
+      .max(1000, 'Comment cannot exceed 1000 characters')
+      .optional()
+      .transform((val) => (val && val.length > 0 ? val : undefined)),
+  }),
+};
+
+/**
+ * Validation schema for POST /api/v1/complaints/:id/assign
+ */
+export const assignComplaintSchema = {
+  params: z.object({
+    id: z
+      .string({ required_error: 'Complaint ID is required' })
+      .trim()
+      .refine((val) => mongoose.Types.ObjectId.isValid(val), {
+        message: 'Invalid complaint ID format',
+      }),
+  }),
+  body: z.object({
+    workerId: z
+      .string({ required_error: 'Worker ID is required' })
+      .trim()
+      .refine((val) => mongoose.Types.ObjectId.isValid(val), {
+        message: 'Invalid worker ID format',
+      }),
+    departmentId: z
+      .string()
+      .trim()
+      .optional()
+      .refine((val) => !val || mongoose.Types.ObjectId.isValid(val), {
+        message: 'Invalid department ID format',
+      }),
+    notes: z
+      .string()
+      .trim()
+      .max(1000, 'Notes cannot exceed 1000 characters')
+      .optional()
+      .transform((val) => (val && val.length > 0 ? val : undefined)),
+  }),
+};
+
+/**
+ * Validation schema for POST /api/v1/complaints/:id/duplicate
+ */
+export const markDuplicateSchema = {
+  params: z.object({
+    id: z
+      .string({ required_error: 'Complaint ID is required' })
+      .trim()
+      .refine((val) => mongoose.Types.ObjectId.isValid(val), {
+        message: 'Invalid complaint ID format',
+      }),
+  }),
+  body: z.object({
+    primaryComplaintId: z
+      .string({ required_error: 'Primary complaint ID is required' })
+      .trim()
+      .refine((val) => mongoose.Types.ObjectId.isValid(val), {
+        message: 'Invalid primary complaint ID format',
+      }),
+  }),
+};
