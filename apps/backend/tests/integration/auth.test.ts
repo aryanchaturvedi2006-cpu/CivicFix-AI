@@ -7,12 +7,13 @@ import { UserModel, RefreshTokenModel, AuditLogModel } from '../../src/models/in
 import { Role } from '../../src/constants/roles.js';
 import { TokenService } from '../../src/services/token.service.js';
 
-// Helper to create chainable mock queries supporting .select(), .populate(), and direct await
+// Helper to create chainable mock queries supporting .select(), .populate(), .lean(), and direct await
 function createMockQuery(resolvedValue: any) {
   const query: any = {
     _resolvedValue: resolvedValue,
     select: vi.fn().mockImplementation(() => query),
     populate: vi.fn().mockImplementation(() => query),
+    lean: vi.fn().mockImplementation(() => Promise.resolve(resolvedValue)),
     exec: vi.fn().mockResolvedValue(resolvedValue),
     then(resolve: any, reject: any) {
       return Promise.resolve(resolvedValue).then(resolve, reject);
@@ -509,6 +510,7 @@ describe('Authentication Flow Integration Tests (Mongoose M2)', () => {
           phone: null,
           role: Role.AUTHORITY,
           departmentId: { _id: deptId, name: 'Roads', code: 'ROADS' },
+          isActive: true,
           createdAt: new Date(),
         })
       );
@@ -529,6 +531,58 @@ describe('Authentication Flow Integration Tests (Mongoose M2)', () => {
       expect(res.status).toBe(401);
       expect(res.body.success).toBe(false);
       expect(res.body.error.code).toBe('UNAUTHORIZED');
+    });
+
+    it('should reject request with invalid or malformed Bearer token with 401', async () => {
+      const res = await request(app)
+        .get('/api/v1/auth/me')
+        .set('Authorization', 'Bearer invalid.token.value');
+
+      expect(res.status).toBe(401);
+      expect(res.body.success).toBe(false);
+      expect(res.body.error.code).toBe('TOKEN_INVALID');
+    });
+
+    it('should reject deactivated user with 403 ACCOUNT_DEACTIVATED via requireActiveUser on /me', async () => {
+      const deactivatedUserId = new mongoose.Types.ObjectId('507f1f77bcf86cd799439099');
+      const token = TokenService.generateAccessToken({
+        sub: deactivatedUserId.toString(),
+        email: 'deactivated@civicfix.gov',
+        role: Role.CITIZEN,
+        fullName: 'Deactivated User',
+      });
+
+      (UserModel.findById as any).mockReturnValue(
+        createMockQuery({
+          _id: deactivatedUserId,
+          isActive: false,
+        })
+      );
+
+      const res = await request(app)
+        .get('/api/v1/auth/me')
+        .set('Authorization', `Bearer ${token}`);
+
+      expect(res.status).toBe(403);
+      expect(res.body.success).toBe(false);
+      expect(res.body.error.code).toBe('ACCOUNT_DEACTIVATED');
+      expect(res.body.error.message).toContain('account has been deactivated');
+    });
+
+    it('should return 429 AUTH_RATE_LIMIT_EXCEEDED when refresh endpoint rate limit is exceeded', async () => {
+      const testIp = '198.51.100.88';
+      let lastRes: any;
+      for (let i = 0; i < 105; i++) {
+        lastRes = await request(app)
+          .post('/api/v1/auth/refresh')
+          .set('X-Forwarded-For', testIp)
+          .send({ refreshToken: 'dummy-token' });
+        if (lastRes.status === 429) break;
+      }
+      expect(lastRes.status).toBe(429);
+      expect(lastRes.body.success).toBe(false);
+      expect(lastRes.body.error.code).toBe('AUTH_RATE_LIMIT_EXCEEDED');
+      expect(lastRes.body.error.message).toContain('Too many authentication attempts');
     });
   });
 });

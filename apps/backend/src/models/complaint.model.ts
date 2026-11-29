@@ -14,6 +14,7 @@ export interface IComplaintMedia {
   mediaType: MediaType;
   mimeType: string;
   sizeBytes: number;
+  uploadedById?: mongoose.Types.ObjectId | null;
   createdAt: Date;
 }
 
@@ -63,6 +64,9 @@ export interface IComplaint {
   isDuplicate: boolean;
   primaryComplaintId?: mongoose.Types.ObjectId | null;
 
+  // Citizen Upvotes
+  upvoteCount: number;
+
   // SLA and Escalation
   slaDeadline?: Date | null;
   slaBreached: boolean;
@@ -111,6 +115,11 @@ const ComplaintMediaSubSchema = new Schema<IComplaintMedia>(
       type: Number,
       required: [true, 'Size in bytes is required'],
       min: [0, 'Size must be a non-negative number'],
+    },
+    uploadedById: {
+      type: Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
     },
     createdAt: {
       type: Date,
@@ -341,6 +350,14 @@ const ComplaintSchema = new Schema<IComplaint>(
       type: Schema.Types.ObjectId,
       ref: 'Complaint',
       default: null,
+    },
+
+    // Citizen Upvotes
+    upvoteCount: {
+      type: Number,
+      default: 0,
+      min: [0, 'Upvote count cannot be negative'],
+      index: true,
     },
 
     // Decoupled SLA and Escalation

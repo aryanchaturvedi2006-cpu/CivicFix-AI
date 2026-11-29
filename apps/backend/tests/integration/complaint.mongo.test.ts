@@ -1278,4 +1278,370 @@ describe('Real MongoDB Integration Tests (Replica Set rs0) — Complaint Service
     expect(targetAfter?.isDuplicate).toBe(false);
     expect(targetAfter?.status).toBe(ComplaintStatus.PENDING_REVIEW);
   });
+
+  // 26. Global complaint listing via listAllComplaints in real MongoDB
+  it('26. should list complaints globally across multiple departments via listAllComplaints in real MongoDB', async () => {
+    const secondDept = await DepartmentModel.create({
+      name: 'Sanitation Division M4B',
+      code: 'SAN-M4B',
+      description: 'Waste management and sanitation',
+      slaPolicies: [],
+    });
+
+    // Complaint in testDepartment
+    await ComplaintModel.create({
+      trackingNumber: 'CF-20261124-GLOB001',
+      citizenId: testCitizen._id,
+      departmentId: testDepartment._id,
+      title: 'Pothole on Main Boulevard',
+      description: 'Dangerous pothole needs immediate asphalt repair',
+      category: ComplaintCategory.ROAD_DAMAGE,
+      severity: SeverityLevel.HIGH,
+      status: ComplaintStatus.SUBMITTED,
+      location: { type: 'Point', coordinates: [77.6, 12.9] },
+      isDuplicate: false,
+    });
+
+    // Complaint in secondDept
+    await ComplaintModel.create({
+      trackingNumber: 'CF-20261124-GLOB002',
+      citizenId: testCitizen._id,
+      departmentId: secondDept._id,
+      title: 'Garbage dump near school gate',
+      description: 'Overflowing garbage bin creating public health hazard',
+      category: ComplaintCategory.GARBAGE,
+      severity: SeverityLevel.MEDIUM,
+      status: ComplaintStatus.SUBMITTED,
+      location: { type: 'Point', coordinates: [77.61, 12.91] },
+      isDuplicate: false,
+    });
+
+    // Unrouted complaint (no department)
+    await ComplaintModel.create({
+      trackingNumber: 'CF-20261124-GLOB003',
+      citizenId: testCitizen._id,
+      departmentId: null,
+      title: 'Streetlight pole tilted near park',
+      description: 'Electric pole tilted after heavy storm',
+      category: ComplaintCategory.STREETLIGHT,
+      severity: SeverityLevel.LOW,
+      status: ComplaintStatus.SUBMITTED,
+      location: { type: 'Point', coordinates: [77.62, 12.92] },
+      isDuplicate: false,
+    });
+
+    const globalResult = await service.listAllComplaints({ page: 1, limit: 10 });
+    expect(globalResult.total).toBe(3);
+    expect(globalResult.complaints).toHaveLength(3);
+    expect(globalResult.page).toBe(1);
+    expect(globalResult.limit).toBe(10);
+  });
+
+  // 27. Unrouted complaint filtering via listAllComplaints in real MongoDB
+  it('27. should filter unrouted complaints where departmentId is null via listAllComplaints in real MongoDB', async () => {
+    // Complaint with department
+    await ComplaintModel.create({
+      trackingNumber: 'CF-20261124-ROUTED01',
+      citizenId: testCitizen._id,
+      departmentId: testDepartment._id,
+      title: 'Broken water valve',
+      description: 'Water valve leaking continuously into storm drain',
+      category: ComplaintCategory.WATER_LEAKAGE,
+      severity: SeverityLevel.HIGH,
+      status: ComplaintStatus.SUBMITTED,
+      location: { type: 'Point', coordinates: [77.6, 12.9] },
+      isDuplicate: false,
+    });
+
+    // Unrouted complaint
+    const unrouted = await ComplaintModel.create({
+      trackingNumber: 'CF-20261124-UNROUT01',
+      citizenId: testCitizen._id,
+      departmentId: null,
+      title: 'Unassigned municipal inquiry',
+      description: 'General inquiry about property drainage blockage',
+      category: ComplaintCategory.DRAINAGE,
+      severity: SeverityLevel.LOW,
+      status: ComplaintStatus.SUBMITTED,
+      location: { type: 'Point', coordinates: [77.61, 12.91] },
+      isDuplicate: false,
+    });
+
+    const unroutedResult = await service.listAllComplaints({ unrouted: true });
+    expect(unroutedResult.total).toBe(1);
+    expect(unroutedResult.complaints).toHaveLength(1);
+    expect(unroutedResult.complaints[0].id).toBe(unrouted._id.toString());
+    expect(unroutedResult.complaints[0].departmentId).toBeNull();
+  });
+
+  // 28. Advanced category, severity, and text search filtering in real MongoDB
+  it('28. should filter complaints by category, severity, and keyword search via listAllComplaints in real MongoDB', async () => {
+    await ComplaintModel.create({
+      trackingNumber: 'CF-20261124-SRCH001',
+      citizenId: testCitizen._id,
+      departmentId: testDepartment._id,
+      title: 'Massive pothole on Outer Ring Road',
+      description: 'Deep road damage causing traffic jams',
+      category: ComplaintCategory.ROAD_DAMAGE,
+      severity: SeverityLevel.CRITICAL,
+      status: ComplaintStatus.SUBMITTED,
+      location: { type: 'Point', coordinates: [77.6, 12.9] },
+      isDuplicate: false,
+    });
+
+    await ComplaintModel.create({
+      trackingNumber: 'CF-20261124-SRCH002',
+      citizenId: testCitizen._id,
+      departmentId: testDepartment._id,
+      title: 'Minor pothole in residential lane',
+      description: 'Small surface damage',
+      category: ComplaintCategory.ROAD_DAMAGE,
+      severity: SeverityLevel.LOW,
+      status: ComplaintStatus.SUBMITTED,
+      location: { type: 'Point', coordinates: [77.61, 12.91] },
+      isDuplicate: false,
+    });
+
+    // Filter by category + severity
+    const criticalRoads = await service.listAllComplaints({
+      category: ComplaintCategory.ROAD_DAMAGE,
+      severity: SeverityLevel.CRITICAL,
+    });
+    expect(criticalRoads.total).toBe(1);
+    expect(criticalRoads.complaints[0].trackingNumber).toBe('CF-20261124-SRCH001');
+
+    // Keyword search matching 'Outer Ring'
+    const searchMatch = await service.listAllComplaints({ search: 'Outer Ring' });
+    expect(searchMatch.total).toBe(1);
+    expect(searchMatch.complaints[0].trackingNumber).toBe('CF-20261124-SRCH001');
+
+    // Keyword search with no match
+    const noMatch = await service.listAllComplaints({ search: 'nonexistent keyword' });
+    expect(noMatch.total).toBe(0);
+    expect(noMatch.complaints).toHaveLength(0);
+  });
+
+  // 29. Date range filtering in real MongoDB
+  it('29. should filter complaints by date range via listAllComplaints in real MongoDB', async () => {
+    const pastDate = new Date('2025-06-15T10:00:00.000Z');
+    const recentDate = new Date('2026-11-20T10:00:00.000Z');
+
+    await ComplaintModel.create({
+      trackingNumber: 'CF-20250615-HIST001',
+      citizenId: testCitizen._id,
+      departmentId: testDepartment._id,
+      title: 'Historical street repair',
+      description: 'Old complaint from last year',
+      category: ComplaintCategory.ROAD_DAMAGE,
+      severity: SeverityLevel.LOW,
+      status: ComplaintStatus.RESOLVED,
+      location: { type: 'Point', coordinates: [77.6, 12.9] },
+      isDuplicate: false,
+      createdAt: pastDate,
+      updatedAt: pastDate,
+    });
+
+    await ComplaintModel.create({
+      trackingNumber: 'CF-20261120-CURR001',
+      citizenId: testCitizen._id,
+      departmentId: testDepartment._id,
+      title: 'Current month pipeline issue',
+      description: 'Recent pipeline leak',
+      category: ComplaintCategory.WATER_LEAKAGE,
+      severity: SeverityLevel.HIGH,
+      status: ComplaintStatus.SUBMITTED,
+      location: { type: 'Point', coordinates: [77.6, 12.9] },
+      isDuplicate: false,
+      createdAt: recentDate,
+      updatedAt: recentDate,
+    });
+
+    // Query exclusively within 2026 date range
+    const range2026 = await service.listAllComplaints({
+      from: '2026-01-01T00:00:00.000Z',
+      to: '2026-12-31T23:59:59.999Z',
+    });
+    expect(range2026.total).toBe(1);
+    expect(range2026.complaints[0].trackingNumber).toBe('CF-20261120-CURR001');
+
+    // Query exclusively within 2025 date range
+    const range2025 = await service.listAllComplaints({
+      from: '2025-01-01T00:00:00.000Z',
+      to: '2025-12-31T23:59:59.999Z',
+    });
+    expect(range2025.total).toBe(1);
+    expect(range2025.complaints[0].trackingNumber).toBe('CF-20250615-HIST001');
+  });
+
+  // 30. Date-only upper boundary in real MongoDB (M4C Phase 1)
+  it('30. should match complaints across the entire day when using date-only to filter (start, midday, and final millisecond in real MongoDB)', async () => {
+    const tStart = new Date('2026-01-31T00:00:00.000Z');
+    const tMid = new Date('2026-01-31T12:00:00.000Z');
+    const tEnd = new Date('2026-01-31T23:59:59.999Z');
+    const tNext = new Date('2026-02-01T00:00:00.000Z');
+
+    await ComplaintModel.create([
+      {
+        trackingNumber: 'CF-20260131-TIME001',
+        citizenId: testCitizen._id,
+        departmentId: testDepartment._id,
+        title: 'Start of day complaint',
+        description: 'Created at 00:00:00 UTC',
+        category: ComplaintCategory.ROAD_DAMAGE,
+        severity: SeverityLevel.LOW,
+        status: ComplaintStatus.SUBMITTED,
+        location: { type: 'Point', coordinates: [77.6, 12.9] },
+        isDuplicate: false,
+        createdAt: tStart,
+        updatedAt: tStart,
+      },
+      {
+        trackingNumber: 'CF-20260131-TIME002',
+        citizenId: testCitizen._id,
+        departmentId: testDepartment._id,
+        title: 'Midday complaint',
+        description: 'Created at 12:00:00 UTC',
+        category: ComplaintCategory.ROAD_DAMAGE,
+        severity: SeverityLevel.LOW,
+        status: ComplaintStatus.SUBMITTED,
+        location: { type: 'Point', coordinates: [77.6, 12.9] },
+        isDuplicate: false,
+        createdAt: tMid,
+        updatedAt: tMid,
+      },
+      {
+        trackingNumber: 'CF-20260131-TIME003',
+        citizenId: testCitizen._id,
+        departmentId: testDepartment._id,
+        title: 'Final millisecond complaint',
+        description: 'Created at 23:59:59.999 UTC',
+        category: ComplaintCategory.ROAD_DAMAGE,
+        severity: SeverityLevel.LOW,
+        status: ComplaintStatus.SUBMITTED,
+        location: { type: 'Point', coordinates: [77.6, 12.9] },
+        isDuplicate: false,
+        createdAt: tEnd,
+        updatedAt: tEnd,
+      },
+      {
+        trackingNumber: 'CF-20260201-TIME004',
+        citizenId: testCitizen._id,
+        departmentId: testDepartment._id,
+        title: 'Next day midnight complaint',
+        description: 'Created at 2026-02-01 00:00:00 UTC',
+        category: ComplaintCategory.ROAD_DAMAGE,
+        severity: SeverityLevel.LOW,
+        status: ComplaintStatus.SUBMITTED,
+        location: { type: 'Point', coordinates: [77.6, 12.9] },
+        isDuplicate: false,
+        createdAt: tNext,
+        updatedAt: tNext,
+      },
+    ]);
+
+    // Query with date-only to=2026-01-31
+    const result = await service.listAllComplaints({
+      from: '2026-01-31',
+      to: '2026-01-31',
+    });
+
+    const trackingNumbers = result.complaints.map((c) => c.trackingNumber);
+    expect(trackingNumbers).toContain('CF-20260131-TIME001');
+    expect(trackingNumbers).toContain('CF-20260131-TIME002');
+    expect(trackingNumbers).toContain('CF-20260131-TIME003');
+    expect(trackingNumbers).not.toContain('CF-20260201-TIME004');
+  });
+
+  // 31. Exact upper boundary preservation for full ISO timestamp in real MongoDB
+  it('31. should retain exact upper boundary cutoff when full ISO timestamp is passed in real MongoDB', async () => {
+    const tExact = new Date('2026-03-15T15:00:00.000Z');
+    const tAfter = new Date('2026-03-15T15:00:01.000Z');
+
+    await ComplaintModel.create([
+      {
+        trackingNumber: 'CF-20260315-ISO001',
+        citizenId: testCitizen._id,
+        departmentId: testDepartment._id,
+        title: 'Complaint exactly at cutoff',
+        description: 'Created at 15:00:00.000Z',
+        category: ComplaintCategory.GARBAGE,
+        severity: SeverityLevel.LOW,
+        status: ComplaintStatus.SUBMITTED,
+        location: { type: 'Point', coordinates: [77.6, 12.9] },
+        isDuplicate: false,
+        createdAt: tExact,
+        updatedAt: tExact,
+      },
+      {
+        trackingNumber: 'CF-20260315-ISO002',
+        citizenId: testCitizen._id,
+        departmentId: testDepartment._id,
+        title: 'Complaint one second past cutoff',
+        description: 'Created at 15:00:01.000Z',
+        category: ComplaintCategory.GARBAGE,
+        severity: SeverityLevel.LOW,
+        status: ComplaintStatus.SUBMITTED,
+        location: { type: 'Point', coordinates: [77.6, 12.9] },
+        isDuplicate: false,
+        createdAt: tAfter,
+        updatedAt: tAfter,
+      },
+    ]);
+
+    const result = await service.listAllComplaints({
+      from: '2026-03-15T00:00:00.000Z',
+      to: '2026-03-15T15:00:00.000Z',
+    });
+
+    const trackingNumbers = result.complaints.map((c) => c.trackingNumber);
+    expect(trackingNumbers).toContain('CF-20260315-ISO001');
+    expect(trackingNumbers).not.toContain('CF-20260315-ISO002');
+  });
+
+  // 32. Explicit timezone offset handling in real MongoDB
+  it('32. should respect explicit timezone offsets during date filtering in real MongoDB', async () => {
+    // 2026-04-10T23:59:59.999+05:30 corresponds to 2026-04-10T18:29:59.999Z in UTC
+    const tBefore = new Date('2026-04-10T18:00:00.000Z');
+    const tAfter = new Date('2026-04-10T19:00:00.000Z');
+
+    await ComplaintModel.create([
+      {
+        trackingNumber: 'CF-20260410-TZ001',
+        citizenId: testCitizen._id,
+        departmentId: testDepartment._id,
+        title: 'Complaint before offset cutoff',
+        description: 'Created at 18:00 UTC (before 18:29:59.999 UTC)',
+        category: ComplaintCategory.STREETLIGHT,
+        severity: SeverityLevel.LOW,
+        status: ComplaintStatus.SUBMITTED,
+        location: { type: 'Point', coordinates: [77.6, 12.9] },
+        isDuplicate: false,
+        createdAt: tBefore,
+        updatedAt: tBefore,
+      },
+      {
+        trackingNumber: 'CF-20260410-TZ002',
+        citizenId: testCitizen._id,
+        departmentId: testDepartment._id,
+        title: 'Complaint after offset cutoff',
+        description: 'Created at 19:00 UTC (after 18:29:59.999 UTC)',
+        category: ComplaintCategory.STREETLIGHT,
+        severity: SeverityLevel.LOW,
+        status: ComplaintStatus.SUBMITTED,
+        location: { type: 'Point', coordinates: [77.6, 12.9] },
+        isDuplicate: false,
+        createdAt: tAfter,
+        updatedAt: tAfter,
+      },
+    ]);
+
+    const result = await service.listAllComplaints({
+      from: '2026-04-10T00:00:00.000Z',
+      to: '2026-04-10T23:59:59.999+05:30',
+    });
+
+    const trackingNumbers = result.complaints.map((c) => c.trackingNumber);
+    expect(trackingNumbers).toContain('CF-20260410-TZ001');
+    expect(trackingNumbers).not.toContain('CF-20260410-TZ002');
+  });
 });

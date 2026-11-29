@@ -1,10 +1,10 @@
 import { Request, Response, NextFunction } from 'express';
 import mongoose from 'mongoose';
-import { ComplaintService } from '../services/complaint.service.js';
+import { ComplaintService, ComplaintFilterOptions } from '../services/complaint.service.js';
 import { sendCreated, sendSuccess } from '../utils/response.util.js';
 import { UnauthorizedError, ForbiddenError, NotFoundError, ValidationError } from '../utils/errors.js';
 import { Role } from '../constants/roles.js';
-import { ComplaintStatus } from '../constants/status.js';
+import { ComplaintCategory, ComplaintStatus, SeverityLevel } from '../constants/status.js';
 
 let defaultComplaintService: ComplaintService | null = null;
 
@@ -53,6 +53,7 @@ export class ComplaintController {
         files,
         ipAddress,
         userAgent,
+        autoDetectDuplicates: true,
       });
 
       sendCreated(res, result);
@@ -219,6 +220,67 @@ export class ComplaintController {
   }
 
   /**
+   * GET /api/v1/complaints
+   * Global complaint overview across all departments with advanced filters and unrouted support.
+   * Restricted strictly to administrators.
+   */
+  public static async listAllComplaints(
+    req: Request,
+    res: Response,
+    next: NextFunction
+  ): Promise<void> {
+    try {
+      if (!req.user || !req.user.id) {
+        throw new UnauthorizedError('Authentication required.');
+      }
+
+      if (req.user.role !== Role.ADMIN) {
+        throw new ForbiddenError('Access denied. Administrator privileges required.', 'FORBIDDEN');
+      }
+
+      const page = req.query.page ? Math.max(1, parseInt(String(req.query.page), 10) || 1) : 1;
+      const limit = req.query.limit
+        ? Math.min(100, Math.max(1, parseInt(String(req.query.limit), 10) || 10))
+        : 10;
+      const status = req.query.status as ComplaintStatus | undefined;
+      const category = req.query.category as ComplaintCategory | undefined;
+      const severity = req.query.severity as SeverityLevel | undefined;
+      const from = req.query.from ? String(req.query.from) : undefined;
+      const to = req.query.to ? String(req.query.to) : undefined;
+      const search = req.query.search ? String(req.query.search) : undefined;
+      const unrouted = req.query.unrouted === 'true' || (req.query.unrouted as unknown) === true;
+      const departmentId = req.query.departmentId ? String(req.query.departmentId) : undefined;
+
+      const filterOptions: ComplaintFilterOptions = {
+        page,
+        limit,
+        status,
+        ...(category ? { category } : {}),
+        ...(severity ? { severity } : {}),
+        ...(from ? { from } : {}),
+        ...(to ? { to } : {}),
+        ...(search ? { search } : {}),
+        ...(unrouted ? { unrouted: true } : {}),
+        ...(departmentId ? { departmentId } : {}),
+      };
+
+      const service = getComplaintService();
+      const result = await service.listAllComplaints(filterOptions);
+
+      const totalPages = Math.ceil(result.total / result.limit) || 1;
+
+      sendSuccess(res, result.complaints, 200, {
+        page: result.page,
+        limit: result.limit,
+        total: result.total,
+        totalPages,
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /**
    * GET /api/v1/complaints/citizen/me
    * Lists complaints submitted by the authenticated citizen
    */
@@ -239,9 +301,25 @@ export class ComplaintController {
         ? Math.min(100, Math.max(1, parseInt(String(req.query.limit), 10) || 10))
         : 10;
       const status = req.query.status as ComplaintStatus | undefined;
+      const category = req.query.category as ComplaintCategory | undefined;
+      const severity = req.query.severity as SeverityLevel | undefined;
+      const from = req.query.from ? String(req.query.from) : undefined;
+      const to = req.query.to ? String(req.query.to) : undefined;
+      const search = req.query.search ? String(req.query.search) : undefined;
+
+      const filterOptions: ComplaintFilterOptions = {
+        page,
+        limit,
+        status,
+        ...(category ? { category } : {}),
+        ...(severity ? { severity } : {}),
+        ...(from ? { from } : {}),
+        ...(to ? { to } : {}),
+        ...(search ? { search } : {}),
+      };
 
       const service = getComplaintService();
-      const result = await service.listCitizenComplaints(citizenId, { page, limit, status });
+      const result = await service.listCitizenComplaints(citizenId, filterOptions);
 
       const totalPages = Math.ceil(result.total / result.limit) || 1;
 
@@ -289,9 +367,25 @@ export class ComplaintController {
         ? Math.min(100, Math.max(1, parseInt(String(req.query.limit), 10) || 10))
         : 10;
       const status = req.query.status as ComplaintStatus | undefined;
+      const category = req.query.category as ComplaintCategory | undefined;
+      const severity = req.query.severity as SeverityLevel | undefined;
+      const from = req.query.from ? String(req.query.from) : undefined;
+      const to = req.query.to ? String(req.query.to) : undefined;
+      const search = req.query.search ? String(req.query.search) : undefined;
+
+      const filterOptions: ComplaintFilterOptions = {
+        page,
+        limit,
+        status,
+        ...(category ? { category } : {}),
+        ...(severity ? { severity } : {}),
+        ...(from ? { from } : {}),
+        ...(to ? { to } : {}),
+        ...(search ? { search } : {}),
+      };
 
       const service = getComplaintService();
-      const result = await service.listDepartmentComplaints(departmentId, { page, limit, status });
+      const result = await service.listDepartmentComplaints(departmentId, filterOptions);
 
       const totalPages = Math.ceil(result.total / result.limit) || 1;
 
@@ -528,6 +622,85 @@ export class ComplaintController {
         actorRole: req.user.role,
         actorDepartmentId: req.user.departmentId,
       });
+
+      sendSuccess(res, result);
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /**
+   * POST /api/v1/complaints/:id/proof
+   * Uploads resolution proof photograph by an assigned worker
+   */
+  public static async uploadResolutionProof(
+    req: Request,
+    res: Response,
+    next: NextFunction
+  ): Promise<void> {
+    try {
+      if (!req.user || !req.user.id) {
+        throw new UnauthorizedError('Authentication required.');
+      }
+
+      const { id } = req.params;
+      if (!mongoose.Types.ObjectId.isValid(id)) {
+        throw new ValidationError('Invalid complaint ID format', 'INVALID_COMPLAINT_ID');
+      }
+
+      let file: Express.Multer.File | undefined = req.file;
+      if (!file && req.files) {
+        if (Array.isArray(req.files) && req.files.length > 0) {
+          file = req.files[0];
+        } else if (typeof req.files === 'object') {
+          const filesArray = Object.values(req.files).flat();
+          if (filesArray.length > 0) {
+            file = filesArray[0];
+          }
+        }
+      }
+
+      if (!file || !file.buffer || file.buffer.length === 0) {
+        throw new ValidationError('Resolution proof photograph is required', 'PROOF_IMAGE_REQUIRED');
+      }
+
+      const userAgent = req.headers['user-agent'];
+      const ipAddress = req.ip || req.socket.remoteAddress;
+
+      const service = getComplaintService();
+      const result = await service.uploadResolutionProof(id, file, {
+        workerId: req.user.id,
+        ipAddress,
+        userAgent,
+      });
+
+      sendCreated(res, result);
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /**
+   * POST /api/v1/complaints/:id/upvote
+   * Records an upvote from the authenticated citizen
+   */
+  public static async upvoteComplaint(
+    req: Request,
+    res: Response,
+    next: NextFunction
+  ): Promise<void> {
+    try {
+      if (!req.user || !req.user.id) {
+        throw new UnauthorizedError('Authentication required.');
+      }
+
+      const { id } = req.params;
+      if (!mongoose.Types.ObjectId.isValid(id)) {
+        throw new ValidationError('Invalid complaint ID format', 'INVALID_COMPLAINT_ID');
+      }
+
+      const service = getComplaintService();
+      const result = await service.upvoteComplaint(id, req.user.id);
 
       sendSuccess(res, result);
     } catch (error) {

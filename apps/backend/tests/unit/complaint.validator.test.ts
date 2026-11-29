@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { submitComplaintBody } from '../../src/validators/complaint.validator.js';
+import { submitComplaintBody, listAllComplaintsSchema } from '../../src/validators/complaint.validator.js';
 import { ComplaintCategory } from '../../src/constants/status.js';
 
 describe('Complaint Validator Unit Tests', () => {
@@ -230,6 +230,98 @@ describe('Complaint Validator Unit Tests', () => {
         wardNumber: 'W'.repeat(51),
       };
       expect(submitComplaintBody.safeParse(payload).success).toBe(false);
+    });
+  });
+
+  describe('Date Filter Validation (M4C Phase 1)', () => {
+    it('should accept valid date-only from and to parameters', () => {
+      const result = listAllComplaintsSchema.query.safeParse({
+        from: '2026-01-01',
+        to: '2026-01-31',
+      });
+      expect(result.success).toBe(true);
+    });
+
+    it('should accept a single-day date-only window where from equals to', () => {
+      const result = listAllComplaintsSchema.query.safeParse({
+        from: '2026-01-31',
+        to: '2026-01-31',
+      });
+      expect(result.success).toBe(true);
+    });
+
+    it('should accept full ISO timestamps with UTC indicator', () => {
+      const result = listAllComplaintsSchema.query.safeParse({
+        from: '2026-01-01T00:00:00.000Z',
+        to: '2026-01-31T15:00:00.000Z',
+      });
+      expect(result.success).toBe(true);
+    });
+
+    it('should accept full ISO timestamps with timezone offsets', () => {
+      const result = listAllComplaintsSchema.query.safeParse({
+        to: '2026-01-31T23:59:59.999+05:30',
+      });
+      expect(result.success).toBe(true);
+    });
+
+    it('should reject reversed date range when from is after to', () => {
+      const result = listAllComplaintsSchema.query.safeParse({
+        from: '2026-02-01',
+        to: '2026-01-31',
+      });
+      expect(result.success).toBe(false);
+      if (!result.success) {
+        expect(result.error.issues[0].message).toContain('earlier than or equal to');
+      }
+    });
+
+    it('should reject impossible calendar dates like 2026-02-31', () => {
+      const result = listAllComplaintsSchema.query.safeParse({
+        to: '2026-02-31',
+      });
+      expect(result.success).toBe(false);
+      if (!result.success) {
+        expect(result.error.issues[0].message).toContain('Invalid to date format');
+      }
+    });
+
+    it('should reject impossible calendar month 2026-13-01', () => {
+      const result = listAllComplaintsSchema.query.safeParse({
+        from: '2026-13-01',
+      });
+      expect(result.success).toBe(false);
+      if (!result.success) {
+        expect(result.error.issues[0].message).toContain('Invalid from date format');
+      }
+    });
+
+    it('should reject impossible calendar day 2026-00-10', () => {
+      const result = listAllComplaintsSchema.query.safeParse({
+        from: '2026-00-10',
+      });
+      expect(result.success).toBe(false);
+    });
+
+    it('should reject February 29th on non-leap year 2026-02-29', () => {
+      const result = listAllComplaintsSchema.query.safeParse({
+        to: '2026-02-29',
+      });
+      expect(result.success).toBe(false);
+    });
+
+    it('should accept February 29th on leap year 2024-02-29', () => {
+      const result = listAllComplaintsSchema.query.safeParse({
+        to: '2024-02-29',
+      });
+      expect(result.success).toBe(true);
+    });
+
+    it('should reject malformed non-date strings', () => {
+      const result = listAllComplaintsSchema.query.safeParse({
+        to: 'not-a-valid-date',
+      });
+      expect(result.success).toBe(false);
     });
   });
 });

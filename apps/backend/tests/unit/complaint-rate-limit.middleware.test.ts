@@ -8,6 +8,12 @@ import {
   COMPLAINT_RATE_LIMIT_WINDOW_MS,
   complaintSubmissionLimiter,
 } from '../../src/middlewares/complaint-rate-limit.middleware.js';
+import {
+  createTrackingRateLimiter,
+  TRACKING_RATE_LIMIT_MAX,
+  TRACKING_RATE_LIMIT_WINDOW_MS,
+  trackingRateLimiter,
+} from '../../src/middlewares/rate-limit.middleware.js';
 import { Role } from '../../src/constants/roles.js';
 
 describe('Complaint Submission Rate Limiter Middleware', () => {
@@ -237,6 +243,35 @@ describe('Complaint Submission Rate Limiter Middleware', () => {
       // Next request should succeed
       const allowedAfterReset = await request(shortWindowApp).post('/test-short');
       expect(allowedAfterReset.status).toBe(200);
+    });
+  });
+
+  describe('Tracking Lookup Rate Limiter Configuration and Behavior', () => {
+    it('should have standard policy constants of 30 requests per 15-minute window', () => {
+      expect(TRACKING_RATE_LIMIT_MAX).toBe(30);
+      expect(TRACKING_RATE_LIMIT_WINDOW_MS).toBe(15 * 60 * 1000);
+    });
+
+    it('should create configurable tracking rate limiter with custom thresholds', async () => {
+      const customLimiter = createTrackingRateLimiter({ max: 2, windowMs: 60 * 1000 });
+      const testApp = express();
+      testApp.set('trust proxy', 1);
+      testApp.get('/test-tracking-limit', customLimiter, (_req: Request, res: Response) => {
+        res.status(200).json({ success: true, tracking: 'CF-123' });
+      });
+
+      const testIp = '198.51.100.222';
+      const res1 = await request(testApp).get('/test-tracking-limit').set('X-Forwarded-For', testIp);
+      expect(res1.status).toBe(200);
+
+      const res2 = await request(testApp).get('/test-tracking-limit').set('X-Forwarded-For', testIp);
+      expect(res2.status).toBe(200);
+
+      const res3 = await request(testApp).get('/test-tracking-limit').set('X-Forwarded-For', testIp);
+      expect(res3.status).toBe(429);
+      expect(res3.body.success).toBe(false);
+      expect(res3.body.error.code).toBe('TOO_MANY_REQUESTS');
+      expect(res3.body.error.message).toContain('Too many tracking lookup requests');
     });
   });
 });

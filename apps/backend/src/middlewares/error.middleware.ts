@@ -53,7 +53,7 @@ export function errorHandler(
     return;
   }
 
-  // 4. Database Specific Error handling (MongoDB 11000, Prisma P2002, Prisma P2025)
+  // 4. Database Specific Error handling (MongoDB 11000)
   if (err && typeof err === 'object' && 'code' in err) {
     const errorCode = (err as { code: unknown }).code;
     if (errorCode === 11000) {
@@ -61,18 +61,6 @@ export function errorHandler(
       const fields = keyPattern ? Object.keys(keyPattern).join(', ') : 'field';
       logger.warn(`MongoDB unique constraint failure on [${fields}]`, reqContext);
       sendError(res, `A record with this ${fields} already exists`, 409, 'DUPLICATE_RESOURCE');
-      return;
-    }
-    if (errorCode === 'P2002') {
-      const meta = (err as { meta?: { target?: string[] } }).meta;
-      const fields = meta?.target ? meta.target.join(', ') : 'field';
-      logger.warn(`Prisma unique constraint failure on [${fields}]`, reqContext);
-      sendError(res, `A record with this ${fields} already exists`, 409, 'DUPLICATE_RESOURCE');
-      return;
-    }
-    if (errorCode === 'P2025') {
-      logger.warn(`Prisma record not found`, reqContext);
-      sendError(res, 'The requested database record does not exist', 404, 'RECORD_NOT_FOUND');
       return;
     }
   }
@@ -85,7 +73,29 @@ export function errorHandler(
     return;
   }
 
-  // 5. Unhandled / Unexpected Errors
+  // 6. Mongoose Schema Validation Errors (mongoose.Error.ValidationError)
+  if (
+    err &&
+    typeof err === 'object' &&
+    (err as { name?: string }).name === 'ValidationError' &&
+    'errors' in err &&
+    typeof (err as { errors: unknown }).errors === 'object' &&
+    (err as { errors: Record<string, unknown> }).errors !== null
+  ) {
+    const mongooseErrors = (err as { errors: Record<string, { path?: string; message?: string }> }).errors;
+    const formattedDetails = Object.entries(mongooseErrors).map(([key, val]) => ({
+      path: val?.path || key,
+      message: val?.message || 'Validation failed',
+    }));
+    logger.warn(`Mongoose validation failure on ${req.method} ${req.originalUrl}`, {
+      details: formattedDetails,
+      ...reqContext,
+    });
+    sendError(res, 'Validation failed', 400, 'VALIDATION_ERROR', formattedDetails);
+    return;
+  }
+
+  // 7. Unhandled / Unexpected Errors
   logger.error(`Unhandled internal server error: ${err.message}`, err, reqContext);
 
   const safeMessage = env.NODE_ENV === 'production'

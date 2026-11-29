@@ -1,7 +1,8 @@
 import { z } from 'zod';
 import mongoose from 'mongoose';
-import { ComplaintCategory, ComplaintStatus } from '../constants/status.js';
+import { ComplaintCategory, ComplaintStatus, SeverityLevel } from '../constants/status.js';
 import { isValidTrackingNumber } from '../utils/tracking.util.js';
+import { isValidISODateString, parseDateBoundary } from '../utils/date.util.js';
 
 /**
  * Preprocessor and validator for geographic coordinates (latitude and longitude).
@@ -115,18 +116,76 @@ export const getComplaintByTrackingSchema = {
 };
 
 /**
+ * Shared query filter fields for complaint listings across Admin, Citizen, and Department routes.
+ */
+export const baseComplaintFilterFields = {
+  page: z.coerce.number().int().min(1).default(1),
+  limit: z.coerce.number().int().min(1).max(100).default(10),
+  status: z
+    .nativeEnum(ComplaintStatus, {
+      errorMap: () => ({ message: 'Invalid complaint status' }),
+    })
+    .optional(),
+  category: z
+    .nativeEnum(ComplaintCategory, {
+      errorMap: () => ({ message: 'Invalid complaint category' }),
+    })
+    .optional(),
+  severity: z
+    .nativeEnum(SeverityLevel, {
+      errorMap: () => ({ message: 'Invalid severity level' }),
+    })
+    .optional(),
+  from: z
+    .string()
+    .trim()
+    .refine((val) => isValidISODateString(val), {
+      message: 'Invalid from date format',
+    })
+    .optional(),
+  to: z
+    .string()
+    .trim()
+    .refine((val) => isValidISODateString(val), {
+      message: 'Invalid to date format',
+    })
+    .optional(),
+  search: z
+    .string()
+    .trim()
+    .max(100, { message: 'Search query cannot exceed 100 characters' })
+    .optional(),
+};
+
+/**
+ * Validates that the 'from' date is earlier than or equal to the 'to' date when both are provided.
+ * Uses inclusive upper boundary for date-only 'to' strings (ending at 23:59:59.999Z).
+ */
+export function refineDateRange<T extends z.ZodRawShape>(shape: T) {
+  return z.object(shape).refine(
+    (data: any) => {
+      if (data.from && data.to) {
+        if (!isValidISODateString(data.from) || !isValidISODateString(data.to)) {
+          return true;
+        }
+        const fromDate = parseDateBoundary(data.from, 'start');
+        const toDate = parseDateBoundary(data.to, 'end');
+        return fromDate.getTime() <= toDate.getTime();
+      }
+      return true;
+    },
+    {
+      message: 'Invalid date range: "from" date must be earlier than or equal to "to" date',
+      path: ['from'],
+    }
+  );
+}
+
+/**
  * Validation schema for GET /api/v1/complaints/citizen/me
  */
 export const listCitizenComplaintsSchema = {
-  query: z.object({
-    page: z.coerce.number().int().min(1).default(1),
-    limit: z.coerce.number().int().min(1).max(100).default(10),
-    status: z
-      .nativeEnum(ComplaintStatus, {
-        errorMap: () => ({ message: 'Invalid complaint status' }),
-      })
-      .optional(),
-  }),
+  query: refineDateRange(baseComplaintFilterFields),
 };
 
 /**
@@ -141,12 +200,30 @@ export const listDepartmentComplaintsSchema = {
         message: 'Invalid department ID format',
       }),
   }),
-  query: z.object({
-    page: z.coerce.number().int().min(1).default(1),
-    limit: z.coerce.number().int().min(1).max(100).default(10),
-    status: z
-      .nativeEnum(ComplaintStatus, {
-        errorMap: () => ({ message: 'Invalid complaint status' }),
+  query: refineDateRange(baseComplaintFilterFields),
+};
+
+/**
+ * Validation schema for GET /api/v1/complaints (Admin global overview)
+ */
+export const listAllComplaintsSchema = {
+  query: refineDateRange({
+    ...baseComplaintFilterFields,
+    unrouted: z
+      .preprocess((val) => {
+        if (typeof val === 'string') {
+          const lower = val.trim().toLowerCase();
+          if (lower === 'true') return true;
+          if (lower === 'false') return false;
+        }
+        return val;
+      }, z.boolean())
+      .optional(),
+    departmentId: z
+      .string()
+      .trim()
+      .refine((val) => !val || mongoose.Types.ObjectId.isValid(val), {
+        message: 'Invalid department ID format',
       })
       .optional(),
   }),
@@ -230,6 +307,34 @@ export const markDuplicateSchema = {
       .trim()
       .refine((val) => mongoose.Types.ObjectId.isValid(val), {
         message: 'Invalid primary complaint ID format',
+      }),
+  }),
+};
+
+/**
+ * Validation schema for POST /api/v1/complaints/:id/proof
+ */
+export const uploadResolutionProofSchema = {
+  params: z.object({
+    id: z
+      .string({ required_error: 'Complaint ID is required' })
+      .trim()
+      .refine((val) => mongoose.Types.ObjectId.isValid(val), {
+        message: 'Invalid complaint ID format',
+      }),
+  }),
+};
+
+/**
+ * Validation schema for POST /api/v1/complaints/:id/upvote
+ */
+export const upvoteComplaintSchema = {
+  params: z.object({
+    id: z
+      .string({ required_error: 'Complaint ID is required' })
+      .trim()
+      .refine((val) => mongoose.Types.ObjectId.isValid(val), {
+        message: 'Invalid complaint ID format',
       }),
   }),
 };

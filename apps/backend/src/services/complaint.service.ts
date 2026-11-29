@@ -1,7 +1,5 @@
 import type {} from 'multer';
 import mongoose from 'mongoose';
-import { PrismaClient } from '@prisma/client';
-import { prisma } from '../config/prisma.js';
 import {
   ComplaintCategory,
   ComplaintStatus,
@@ -10,15 +8,22 @@ import {
   MediaType,
 } from '../constants/status.js';
 import { Role } from '../constants/roles.js';
-import { ComplaintModel, UserModel, DepartmentModel } from '../models/index.js';
+import { ComplaintModel, UserModel, DepartmentModel, UpvoteModel } from '../models/index.js';
 import { SubmitComplaintInput } from '../validators/complaint.validator.js';
 import { IStorageProvider, StoredFile } from './storage/storage.interface.js';
 import { getStorageProvider, cleanupUploadedFiles } from './storage/index.js';
 import { AuditService } from './audit.service.js';
+import { NotificationService } from './notification.service.js';
 import { generateTrackingNumber } from '../utils/tracking.util.js';
+import { parseDateBoundary } from '../utils/date.util.js';
+import { calculateHaversineDistance } from '../utils/geo.util.js';
+import { calculateSlaDeadline } from '../config/sla.config.js';
 import { AppError, NotFoundError, ValidationError, ConflictError, InternalServerError, ForbiddenError } from '../utils/errors.js';
 import { logger } from '../utils/logger.util.js';
 import { ComplaintStateMachine, SYSTEM_ROLE } from './state-machine.service.js';
+
+export const DEFAULT_DUPLICATE_RADIUS_METRES = 100;
+export const DEFAULT_DUPLICATE_TIME_WINDOW_DAYS = 7;
 
 /**
  * Service input contract for complaint submission.
@@ -55,6 +60,8 @@ export interface SubmitComplaintContext {
   files?: Express.Multer.File[] | ComplaintMediaFileInput[];
   ipAddress?: string;
   userAgent?: string;
+  autoDetectDuplicates?: boolean;
+  duplicateRadiusMeters?: number;
 }
 
 /**
@@ -69,6 +76,7 @@ export interface StoredMediaResult {
   mediaType: MediaType;
   mimeType: string;
   sizeBytes: number;
+  uploadedById?: string | null;
   createdAt: Date;
 }
 
@@ -91,6 +99,14 @@ export interface ComplaintSubmissionResult {
   wardNumber: string | null;
   isDuplicate?: boolean;
   primaryComplaintId?: string | null;
+  primaryComplaint?: {
+    id: string;
+    trackingNumber: string;
+    title: string;
+    category: ComplaintCategory;
+    upvoteCount: number;
+  } | null;
+  upvoteCount?: number;
   slaDeadline?: Date | null;
   slaBreached?: boolean;
   isEscalated?: boolean;
@@ -117,6 +133,65 @@ export interface ComplaintSubmissionResult {
 }
 
 /**
+ * Filtered task representation returned by the worker task queue.
+ */
+export interface WorkerTaskResult {
+  id: string;
+  trackingNumber: string;
+  title: string;
+  description: string;
+  category: ComplaintCategory;
+  severity: SeverityLevel;
+  status: ComplaintStatus;
+  location: {
+    type: 'Point';
+    coordinates: [number, number];
+  };
+  latitude: number;
+  longitude: number;
+  address: string | null;
+  wardNumber: string | null;
+  upvoteCount?: number;
+  slaDeadline: Date | null;
+  slaBreached: boolean;
+  isEscalated: boolean;
+  escalationLevel: EscalationLevel | null;
+  assignment: {
+    workerId: string;
+    assignedAt: Date;
+    notes: string | null;
+    assignedById: string;
+  } | null;
+  media: StoredMediaResult[];
+  statusHistory: Array<{
+    id?: string;
+    fromStatus: ComplaintStatus;
+    toStatus: ComplaintStatus;
+    changedById: string | null;
+    comment: string | null;
+    createdAt: Date;
+  }>;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+/**
+ * Query filter options for complaint listings (Admin global, Citizen, and Department listings).
+ */
+export interface ComplaintFilterOptions {
+  page?: number;
+  limit?: number;
+  status?: ComplaintStatus;
+  category?: ComplaintCategory;
+  severity?: SeverityLevel;
+  from?: string | Date;
+  to?: string | Date;
+  search?: string;
+  unrouted?: boolean;
+  departmentId?: string;
+}
+
+/**
  * Maximum number of attempts allowed for generating and committing a unique tracking number.
  */
 const MAX_TRACKING_ATTEMPTS = 3;
@@ -127,14 +202,12 @@ const MAX_TRACKING_ATTEMPTS = 3;
  */
 export class ComplaintService {
   private readonly storage: IStorageProvider;
-  private readonly db: PrismaClient;
 
   /**
-   * Initializes ComplaintService with an optional storage provider and transitional Prisma client.
+   * Initializes ComplaintService with an optional storage provider.
    */
-  constructor(storageProvider?: IStorageProvider, prismaClient: PrismaClient = prisma) {
+  constructor(storageProvider?: IStorageProvider) {
     this.storage = storageProvider ?? getStorageProvider();
-    this.db = prismaClient;
   }
 
   /**
@@ -142,13 +215,6 @@ export class ComplaintService {
    */
   public getStorageProvider(): IStorageProvider {
     return this.storage;
-  }
-
-  /**
-   * Returns transitional Prisma client instance.
-   */
-  public getPrismaClient(): PrismaClient {
-    return this.db;
   }
 
   /**
@@ -170,7 +236,7 @@ export class ComplaintService {
 
   /**
    * Checks whether a caught error is a unique constraint violation on trackingNumber
-   * (supporting native MongoDB error 11000 and transitional Prisma P2002).
+   * (supporting native MongoDB error 11000).
    */
   public isTrackingCollision(error: unknown): boolean {
     if (typeof error === 'object' && error !== null) {
@@ -186,74 +252,6 @@ export class ComplaintService {
           if (message.includes('trackingNumber')) {
             return true;
           }
-        }
-        // Transitional Prisma P2002 error
-        if (code === 'P2002') {
-          const target = (error as { meta?: { target?: unknown } }).meta?.target;
-          if (Array.isArray(target) && target.includes('trackingNumber')) {
-            return true;
-          }
-          if (
-            typeof target === 'string' &&
-            (target.includes('trackingNumber') ||
-              target.includes('complaints_trackingNumber_key'))
-          ) {
-            return true;
-          }
-        }
-      }
-    }
-    return false;
-  }
-
-  /**
-   * Checks whether a caught error is a foreign key / reference constraint violation on citizenId.
-   */
-  public isCitizenForeignKeyError(error: unknown): boolean {
-    if (typeof error === 'object' && error !== null) {
-      if ('code' in error && (error as { code: string }).code === 'P2003') {
-        const meta = (error as { meta?: Record<string, unknown> }).meta;
-        const fieldName = meta?.field_name;
-        const target = meta?.target;
-
-        if (typeof fieldName === 'string') {
-          if (
-            fieldName.includes('citizenId') ||
-            fieldName.includes('changedById') ||
-            fieldName.includes('CitizenComplaints') ||
-            fieldName.includes('complaints_citizenId_fkey')
-          ) {
-            return true;
-          }
-        }
-
-        if (
-          Array.isArray(target) &&
-          (target.includes('citizenId') || target.includes('changedById'))
-        ) {
-          return true;
-        }
-
-        if (typeof target === 'string') {
-          if (
-            target.includes('citizenId') ||
-            target.includes('changedById') ||
-            target.includes('complaints_citizenId_fkey')
-          ) {
-            return true;
-          }
-        }
-      }
-      if (
-        (error as { name?: string }).name === 'CastError' &&
-        (error as { path?: string }).path === 'citizenId'
-      ) {
-        return true;
-      }
-      if ((error as { name?: string }).name === 'ValidationError') {
-        const errors = (error as { errors?: Record<string, any> }).errors;
-        if (errors?.citizenId || errors?.['statusHistory.0.changedById']) {
-          return true;
         }
       }
     }
@@ -281,6 +279,9 @@ export class ComplaintService {
           mediaType: m.mediaType,
           mimeType: m.mimeType,
           sizeBytes: m.sizeBytes,
+          uploadedById: m.uploadedById?._id
+            ? m.uploadedById._id.toString()
+            : (m.uploadedById?.toString ? m.uploadedById.toString() : (m.uploadedById ?? null)),
           createdAt: m.createdAt instanceof Date ? m.createdAt : new Date(m.createdAt),
         }))
       : [];
@@ -324,7 +325,17 @@ export class ComplaintService {
       address: doc.address ?? null,
       wardNumber: doc.wardNumber ?? null,
       isDuplicate: doc.isDuplicate ?? false,
-      primaryComplaintId: doc.primaryComplaintId ? doc.primaryComplaintId.toString() : null,
+      primaryComplaintId: doc.primaryComplaintId ? (doc.primaryComplaintId._id ? doc.primaryComplaintId._id.toString() : doc.primaryComplaintId.toString()) : null,
+      primaryComplaint: doc.primaryComplaintId && typeof doc.primaryComplaintId === 'object' && doc.primaryComplaintId.trackingNumber
+        ? {
+            id: doc.primaryComplaintId._id ? doc.primaryComplaintId._id.toString() : (doc.primaryComplaintId.id?.toString ? doc.primaryComplaintId.id.toString() : String(doc.primaryComplaintId.id)),
+            trackingNumber: doc.primaryComplaintId.trackingNumber,
+            title: doc.primaryComplaintId.title,
+            category: doc.primaryComplaintId.category,
+            upvoteCount: typeof doc.primaryComplaintId.upvoteCount === 'number' ? doc.primaryComplaintId.upvoteCount : 0,
+          }
+        : null,
+      upvoteCount: typeof doc.upvoteCount === 'number' ? doc.upvoteCount : 0,
       slaDeadline: doc.slaDeadline ? new Date(doc.slaDeadline) : null,
       slaBreached: doc.slaBreached ?? false,
       isEscalated: doc.isEscalated ?? false,
@@ -334,6 +345,88 @@ export class ComplaintService {
       media: mediaList,
       statusHistory: historyList,
       assignments: assignmentsList,
+    };
+  }
+
+  /**
+   * Maps an internal Mongoose Complaint document to the worker task dashboard DTO.
+   * Extracts the active assignment belonging to the specified worker and excludes sensitive internal fields.
+   */
+  public static mapDocToWorkerTask(doc: any, workerId: string): WorkerTaskResult {
+    const complaintId = doc._id ? doc._id.toString() : (doc.id?.toString ? doc.id.toString() : String(doc.id));
+
+    const mediaList: StoredMediaResult[] = Array.isArray(doc.media)
+      ? doc.media.map((m: any) => ({
+          id: m._id ? m._id.toString() : (m.id?.toString ? m.id.toString() : String(m.id)),
+          complaintId,
+          url: m.url,
+          publicId: m.publicId ?? null,
+          mediaType: m.mediaType,
+          mimeType: m.mimeType,
+          sizeBytes: m.sizeBytes,
+          uploadedById: m.uploadedById?._id
+            ? m.uploadedById._id.toString()
+            : (m.uploadedById?.toString ? m.uploadedById.toString() : (m.uploadedById ?? null)),
+          createdAt: m.createdAt instanceof Date ? m.createdAt : new Date(m.createdAt),
+        }))
+      : [];
+
+    const historyList = Array.isArray(doc.statusHistory)
+      ? doc.statusHistory.map((h: any) => ({
+          id: h._id ? h._id.toString() : (h.id?.toString ? h.id.toString() : String(h.id)),
+          fromStatus: h.fromStatus,
+          toStatus: h.toStatus,
+          changedById: h.changedById?._id
+            ? h.changedById._id.toString()
+            : (h.changedById?.toString ? h.changedById.toString() : (h.changedById ?? null)),
+          comment: h.comment ?? null,
+          createdAt: h.createdAt instanceof Date ? h.createdAt : new Date(h.createdAt),
+        }))
+      : [];
+
+    const activeAssignment = Array.isArray(doc.assignments)
+      ? doc.assignments.find(
+          (a: any) =>
+            a.isActive === true &&
+            ((a.workerId?._id ? a.workerId._id.toString() : (a.workerId?.toString ? a.workerId.toString() : String(a.workerId))) === workerId)
+        )
+      : null;
+
+    return {
+      id: complaintId,
+      trackingNumber: doc.trackingNumber,
+      title: doc.title,
+      description: doc.description,
+      category: doc.category,
+      severity: doc.severity,
+      status: doc.status,
+      location: doc.location ?? {
+        type: 'Point',
+        coordinates: [doc.longitude ?? 0, doc.latitude ?? 0],
+      },
+      latitude: doc.latitude,
+      longitude: doc.longitude,
+      address: doc.address ?? null,
+      wardNumber: doc.wardNumber ?? null,
+      upvoteCount: typeof doc.upvoteCount === 'number' ? doc.upvoteCount : 0,
+      slaDeadline: doc.slaDeadline ? new Date(doc.slaDeadline) : null,
+      slaBreached: doc.slaBreached ?? false,
+      isEscalated: doc.isEscalated ?? false,
+      escalationLevel: doc.escalationLevel ?? null,
+      assignment: activeAssignment
+        ? {
+            workerId,
+            assignedAt: activeAssignment.assignedAt instanceof Date ? activeAssignment.assignedAt : new Date(activeAssignment.assignedAt),
+            notes: activeAssignment.notes ?? null,
+            assignedById: activeAssignment.assignedById?._id
+              ? activeAssignment.assignedById._id.toString()
+              : (activeAssignment.assignedById?.toString ? activeAssignment.assignedById.toString() : String(activeAssignment.assignedById)),
+          }
+        : null,
+      media: mediaList,
+      statusHistory: historyList,
+      createdAt: doc.createdAt instanceof Date ? doc.createdAt : new Date(doc.createdAt),
+      updatedAt: doc.updatedAt instanceof Date ? doc.updatedAt : new Date(doc.updatedAt),
     };
   }
 
@@ -417,6 +510,21 @@ export class ComplaintService {
       }
     }
 
+    // Step 2.5: Optional automatic duplicate detection
+    let duplicatePrimary: any = null;
+    if (context.autoDetectDuplicates === true) {
+      const radius = context.duplicateRadiusMeters ?? DEFAULT_DUPLICATE_RADIUS_METRES;
+      duplicatePrimary = await this.findDuplicateCandidate(
+        {
+          category: input.category,
+          latitude: input.latitude,
+          longitude: input.longitude,
+        },
+        radius,
+        DEFAULT_DUPLICATE_TIME_WINDOW_DAYS
+      );
+    }
+
     // Step 3: Database atomic document creation with tracking collision retry
     let createdResult: ComplaintSubmissionResult | null = null;
 
@@ -424,6 +532,14 @@ export class ComplaintService {
       const trackingNumber = generateTrackingNumber();
 
       try {
+        const initialComment = duplicatePrimary
+          ? `Complaint submitted by citizen. Automatically linked as duplicate of complaint #${duplicatePrimary.trackingNumber}`
+          : 'Complaint submitted by citizen';
+
+        const slaDeadline = duplicatePrimary
+          ? (duplicatePrimary.slaDeadline ? new Date(duplicatePrimary.slaDeadline) : calculateSlaDeadline(input.category, SeverityLevel.MEDIUM, duplicatePrimary.createdAt))
+          : calculateSlaDeadline(input.category, SeverityLevel.MEDIUM);
+
         const complaint = await ComplaintModel.create({
           trackingNumber,
           citizenId: citizenObjectId,
@@ -436,6 +552,13 @@ export class ComplaintService {
           longitude: input.longitude,
           address: input.address ? input.address.trim() : null,
           wardNumber: input.wardNumber ? input.wardNumber.trim() : null,
+          isDuplicate: duplicatePrimary !== null,
+          primaryComplaintId: duplicatePrimary ? duplicatePrimary._id : null,
+          upvoteCount: 0,
+          slaDeadline,
+          slaBreached: false,
+          isEscalated: false,
+          escalationLevel: null,
           media: storedFiles.map((sf) => ({
             url: sf.url,
             publicId: sf.publicId,
@@ -449,7 +572,7 @@ export class ComplaintService {
               fromStatus: ComplaintStatus.SUBMITTED,
               toStatus: ComplaintStatus.SUBMITTED,
               changedById: citizenObjectId,
-              comment: 'Complaint submitted by citizen',
+              comment: initialComment,
               createdAt: new Date(),
             },
           ],
@@ -457,6 +580,131 @@ export class ComplaintService {
         });
 
         createdResult = ComplaintService.mapDocToResult(complaint);
+
+        // Step 3.5: Concurrent Duplicate Race Condition Guard (Part A2)
+        // If this complaint was created as a primary, check if a concurrent submission near the same spot
+        // was created at the exact same moment. If so, determine deterministic winner by ObjectId timestamp.
+        if (!duplicatePrimary && context.autoDetectDuplicates === true) {
+          const radius = context.duplicateRadiusMeters ?? DEFAULT_DUPLICATE_RADIUS_METRES;
+          const concurrentCandidate = await this.findDuplicateCandidate(
+            {
+              category: input.category,
+              latitude: input.latitude,
+              longitude: input.longitude,
+            },
+            radius,
+            DEFAULT_DUPLICATE_TIME_WINDOW_DAYS,
+            complaint._id
+          );
+
+          if (concurrentCandidate) {
+            const thisId = complaint._id.toString();
+            const candId = concurrentCandidate._id.toString();
+            if (candId < thisId) {
+              // The concurrent candidate was created slightly earlier; link this complaint to it as duplicate
+              const rootPrimary =
+                concurrentCandidate.isDuplicate && concurrentCandidate.primaryComplaintId
+                  ? (await ComplaintModel.findById(concurrentCandidate.primaryComplaintId)) || concurrentCandidate
+                  : concurrentCandidate;
+
+              complaint.isDuplicate = true;
+              complaint.primaryComplaintId = rootPrimary._id;
+              if (rootPrimary.slaDeadline) {
+                complaint.slaDeadline = rootPrimary.slaDeadline;
+              }
+              await complaint.save();
+
+              try {
+                await UpvoteModel.create([
+                  {
+                    complaintId: rootPrimary._id,
+                    citizenId: citizenObjectId,
+                  },
+                ]);
+                await ComplaintModel.findByIdAndUpdate(rootPrimary._id, {
+                  $inc: { upvoteCount: 1 },
+                });
+              } catch {
+                // Ignore collision if already upvoted
+              }
+
+              createdResult = ComplaintService.mapDocToResult(complaint);
+              createdResult.isDuplicate = true;
+              createdResult.primaryComplaintId = rootPrimary._id.toString();
+              createdResult.primaryComplaint = {
+                id: rootPrimary._id.toString(),
+                trackingNumber: rootPrimary.trackingNumber,
+                title: rootPrimary.title,
+                category: rootPrimary.category,
+                upvoteCount: (rootPrimary.upvoteCount ?? 0) + 1,
+              };
+
+              try {
+                await AuditService.log({
+                  userId: context.citizenId,
+                  action: 'COMPLAINT_DUPLICATE_AUTO_DETECTED',
+                  entity: 'Complaint',
+                  entityId: complaint._id.toString(),
+                  newValues: {
+                    primaryComplaintId: rootPrimary._id.toString(),
+                    primaryTrackingNumber: rootPrimary.trackingNumber,
+                    concurrentResolution: true,
+                  },
+                  ipAddress: context.ipAddress,
+                  userAgent: context.userAgent,
+                });
+              } catch {
+                // Non-blocking audit log
+              }
+            }
+          }
+        }
+
+        if (duplicatePrimary) {
+          try {
+            await UpvoteModel.create([
+              {
+                complaintId: duplicatePrimary._id,
+                citizenId: citizenObjectId,
+              },
+            ]);
+            await ComplaintModel.findByIdAndUpdate(duplicatePrimary._id, {
+              $inc: { upvoteCount: 1 },
+            });
+          } catch {
+            // Already upvoted primary issue by this citizen; ignore collision
+          }
+
+          createdResult.isDuplicate = true;
+          createdResult.primaryComplaintId = duplicatePrimary._id.toString();
+          createdResult.primaryComplaint = {
+            id: duplicatePrimary._id.toString(),
+            trackingNumber: duplicatePrimary.trackingNumber,
+            title: duplicatePrimary.title,
+            category: duplicatePrimary.category,
+            upvoteCount: (duplicatePrimary.upvoteCount ?? 0) + 1,
+          };
+
+          try {
+            await AuditService.log({
+              userId: context.citizenId,
+              action: 'COMPLAINT_DUPLICATE_AUTO_DETECTED',
+              entity: 'Complaint',
+              entityId: complaint._id.toString(),
+              newValues: {
+                primaryComplaintId: duplicatePrimary._id.toString(),
+                primaryTrackingNumber: duplicatePrimary.trackingNumber,
+              },
+              ipAddress: context.ipAddress,
+              userAgent: context.userAgent,
+            });
+          } catch (auditErr) {
+            logger.warn('Failed to record duplicate auto-detection audit log', {
+              error: (auditErr as Error).message,
+            });
+          }
+        }
+
         break;
       } catch (error) {
         if (this.isTrackingCollision(error) && attempt < MAX_TRACKING_ATTEMPTS) {
@@ -482,17 +730,6 @@ export class ComplaintService {
             'Unable to generate a unique tracking number after multiple attempts. Please try again.',
             500,
             'TRACKING_COLLISION_EXHAUSTED'
-          );
-        }
-
-        if (this.isCitizenForeignKeyError(error)) {
-          logger.warn('Citizen foreign key constraint violation during complaint submission', {
-            citizenId: context.citizenId,
-          });
-          throw new AppError(
-            'The authenticated citizen account does not exist or has been removed',
-            400,
-            'CITIZEN_NOT_FOUND'
           );
         }
 
@@ -527,6 +764,21 @@ export class ComplaintService {
       logger.warn('Failed to record audit log for complaint submission', {
         complaintId: createdResult.id,
         error: auditError instanceof Error ? auditError.message : String(auditError),
+      });
+    }
+
+    // Step 5: Post-transaction notification dispatch (non-blocking)
+    try {
+      const notifService = new NotificationService();
+      await notifService.notifyComplaintSubmitted({
+        _id: createdResult.id,
+        citizenId: context.citizenId,
+        trackingNumber: createdResult.trackingNumber,
+      });
+    } catch (notifErr) {
+      logger.warn('Failed to dispatch notification for complaint submission', {
+        complaintId: createdResult.id,
+        error: notifErr instanceof Error ? notifErr.message : String(notifErr),
       });
     }
 
@@ -573,11 +825,72 @@ export class ComplaintService {
   }
 
   /**
-   * Lists complaints submitted by a specific citizen with pagination and status filter.
+   * Helper that builds a parameterized, injection-safe Mongoose filter query
+   * combining base authorization constraints (e.g. citizenId or departmentId)
+   * with validated optional filters (status, category, severity, date range, search, unrouted).
+   */
+  public static buildFilterQuery(
+    baseFilter: Record<string, unknown>,
+    options: ComplaintFilterOptions = {}
+  ): Record<string, unknown> {
+    const filter: Record<string, unknown> = { ...baseFilter };
+
+    if (options.status) {
+      filter.status = options.status;
+    }
+
+    if (options.category) {
+      filter.category = options.category;
+    }
+
+    if (options.severity) {
+      filter.severity = options.severity;
+    }
+
+    if (options.from || options.to) {
+      const dateQuery: Record<string, unknown> = {};
+      if (options.from) {
+        dateQuery.$gte = parseDateBoundary(options.from, 'start');
+      }
+      if (options.to) {
+        dateQuery.$lte = parseDateBoundary(options.to, 'end');
+      }
+      filter.createdAt = dateQuery;
+    }
+
+    if (options.search && typeof options.search === 'string' && options.search.trim().length > 0) {
+      const escaped = options.search.trim().replace(/[-[\]{}()*+?.,\\^$|#\s]/g, '\\$&');
+      const regex = new RegExp(escaped, 'i');
+      filter.$or = [
+        { title: regex },
+        { description: regex },
+        { address: regex },
+        { trackingNumber: regex },
+      ];
+    }
+
+    // unrouted and departmentId filters only apply when not constrained by an existing baseFilter
+    if (!baseFilter.departmentId && !baseFilter.citizenId) {
+      if (options.unrouted === true) {
+        filter.departmentId = null;
+      } else if (options.departmentId) {
+        const deptObjId = mongoose.Types.ObjectId.isValid(options.departmentId)
+          ? new mongoose.Types.ObjectId(options.departmentId)
+          : options.departmentId;
+        filter.departmentId = deptObjId;
+      }
+    }
+
+    return filter;
+  }
+
+  /**
+   * Lists complaints submitted by a specific citizen with pagination and advanced filters.
+   * Citizen ownership constraint is always preserved.
    */
   public async listCitizenComplaints(
     citizenId: string,
-    options: { page?: number; limit?: number; status?: ComplaintStatus } = {}
+    options: ComplaintFilterOptions = {}
   ): Promise<{ complaints: ComplaintSubmissionResult[]; total: number; page: number; limit: number }> {
     const page = Math.max(1, options.page || 1);
     const limit = Math.min(100, Math.max(1, options.limit || 10));
@@ -587,12 +900,7 @@ export class ComplaintService {
       ? new mongoose.Types.ObjectId(citizenId)
       : citizenId;
 
-    const filter: Record<string, unknown> = {
-      citizenId: citizenObjId,
-    };
-    if (options.status) {
-      filter.status = options.status;
-    }
+    const filter = ComplaintService.buildFilterQuery({ citizenId: citizenObjId }, options);
 
     const [docs, total] = await Promise.all([
       ComplaintModel.find(filter)
@@ -611,11 +919,12 @@ export class ComplaintService {
   }
 
   /**
-   * Lists complaints assigned or routed to a specific department with pagination and status filter.
+   * Lists complaints assigned or routed to a specific department with pagination and advanced filters.
+   * Department isolation constraint is always preserved.
    */
   public async listDepartmentComplaints(
     departmentId: string,
-    options: { page?: number; limit?: number; status?: ComplaintStatus } = {}
+    options: ComplaintFilterOptions = {}
   ): Promise<{ complaints: ComplaintSubmissionResult[]; total: number; page: number; limit: number }> {
     const page = Math.max(1, options.page || 1);
     const limit = Math.min(100, Math.max(1, options.limit || 10));
@@ -625,12 +934,7 @@ export class ComplaintService {
       ? new mongoose.Types.ObjectId(departmentId)
       : departmentId;
 
-    const filter: Record<string, unknown> = {
-      departmentId: deptObjId,
-    };
-    if (options.status) {
-      filter.status = options.status;
-    }
+    const filter = ComplaintService.buildFilterQuery({ departmentId: deptObjId }, options);
 
     const [docs, total] = await Promise.all([
       ComplaintModel.find(filter)
@@ -646,6 +950,216 @@ export class ComplaintService {
       page,
       limit,
     };
+  }
+
+  /**
+   * Lists complaints globally across all departments (with support for unrouted, department, and advanced filters).
+   * Intended exclusively for administrators.
+   */
+  public async listAllComplaints(
+    options: ComplaintFilterOptions = {}
+  ): Promise<{ complaints: ComplaintSubmissionResult[]; total: number; page: number; limit: number }> {
+    const page = Math.max(1, options.page || 1);
+    const limit = Math.min(100, Math.max(1, options.limit || 10));
+    const skip = (page - 1) * limit;
+
+    const filter = ComplaintService.buildFilterQuery({}, options);
+
+    const [docs, total] = await Promise.all([
+      ComplaintModel.find(filter)
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(limit),
+      ComplaintModel.countDocuments(filter),
+    ]);
+
+    return {
+      complaints: docs.map((d) => ComplaintService.mapDocToResult(d)),
+      total,
+      page,
+      limit,
+    };
+  }
+
+  /**
+   * Retrieves paginated tasks actively assigned to the authenticated worker.
+   * Scopes strictly to the worker identity using atomic $elemMatch on active assignments.
+   */
+  public async listWorkerTasks(
+    workerId: string,
+    options: ComplaintFilterOptions = {}
+  ): Promise<{
+    complaints: WorkerTaskResult[];
+    total: number;
+    page: number;
+    limit: number;
+  }> {
+    if (!workerId || !mongoose.Types.ObjectId.isValid(workerId)) {
+      throw new ValidationError('Invalid worker ID format', 'INVALID_WORKER_ID');
+    }
+
+    const page = Math.max(1, options.page || 1);
+    const limit = Math.min(100, Math.max(1, options.limit || 10));
+    const skip = (page - 1) * limit;
+
+    const baseFilter: Record<string, unknown> = {
+      assignments: {
+        $elemMatch: {
+          workerId: new mongoose.Types.ObjectId(workerId),
+          isActive: true,
+        },
+      },
+    };
+
+    const filter = ComplaintService.buildFilterQuery(baseFilter, options);
+
+    const [docs, total] = await Promise.all([
+      ComplaintModel.find(filter)
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(limit),
+      ComplaintModel.countDocuments(filter),
+    ]);
+
+    return {
+      complaints: docs.map((d) => ComplaintService.mapDocToWorkerTask(d, workerId)),
+      total,
+      page,
+      limit,
+    };
+  }
+
+  /**
+   * Uploads an after-resolution photograph for an assigned complaint.
+   * Validates worker assignment, resolvable lifecycle state, stores proof file,
+   * associates proof with the complaint and worker, and rolls back files on database error.
+   */
+  public async uploadResolutionProof(
+    complaintId: string,
+    file: Express.Multer.File | ComplaintMediaFileInput,
+    context: {
+      workerId: string;
+      ipAddress?: string;
+      userAgent?: string;
+    }
+  ): Promise<{ complaint: ComplaintSubmissionResult; proof: StoredMediaResult }> {
+    if (!complaintId || !mongoose.Types.ObjectId.isValid(complaintId)) {
+      throw new ValidationError('Invalid complaint ID format', 'INVALID_COMPLAINT_ID');
+    }
+
+    if (!context.workerId || !mongoose.Types.ObjectId.isValid(context.workerId)) {
+      throw new ValidationError('Invalid worker ID format', 'INVALID_WORKER_ID');
+    }
+
+    if (!file || !file.buffer || file.buffer.length === 0) {
+      throw new ValidationError('Resolution proof photograph is required', 'PROOF_IMAGE_REQUIRED');
+    }
+
+    const doc = await ComplaintModel.findById(complaintId);
+    if (!doc) {
+      throw new NotFoundError(`Complaint with ID '${complaintId}' not found`, 'COMPLAINT_NOT_FOUND');
+    }
+
+    // Lifecycle check: proof can only be uploaded for complaints in ASSIGNED or IN_PROGRESS
+    if (doc.status !== ComplaintStatus.ASSIGNED && doc.status !== ComplaintStatus.IN_PROGRESS) {
+      throw new ValidationError(
+        `Cannot upload resolution proof for complaint in '${doc.status}' status. Proof can only be uploaded for complaints that are ASSIGNED or IN_PROGRESS.`,
+        'INVALID_COMPLAINT_STATUS'
+      );
+    }
+
+    // Worker active assignment check
+    const isAssigned = doc.assignments?.some(
+      (a) =>
+        a.isActive === true &&
+        (a.workerId?.toString ? a.workerId.toString() : String(a.workerId)) === context.workerId
+    );
+
+    if (!isAssigned) {
+      throw new ForbiddenError(
+        'Access denied. You are not assigned to this complaint.',
+        'FORBIDDEN'
+      );
+    }
+
+    // Check worker account active status
+    const worker = await UserModel.findById(context.workerId).select('isActive');
+    if (!worker || !worker.isActive) {
+      throw new ForbiddenError('Worker account is inactive', 'WORKER_INACTIVE');
+    }
+
+    // Store file via storage provider
+    const storedFile = await this.storage.upload({
+      buffer: file.buffer,
+      originalName: file.originalname,
+      mimeType: file.mimetype,
+    });
+
+    try {
+      const proofMediaDoc = {
+        url: storedFile.url,
+        publicId: storedFile.publicId,
+        mediaType: MediaType.RESOLUTION,
+        mimeType: storedFile.mimeType,
+        sizeBytes: storedFile.size,
+        uploadedById: new mongoose.Types.ObjectId(context.workerId),
+        createdAt: new Date(),
+      };
+
+      const updated = await ComplaintModel.findByIdAndUpdate(
+        complaintId,
+        {
+          $push: { media: proofMediaDoc },
+        },
+        { returnDocument: 'after' }
+      );
+
+      if (!updated) {
+        throw new NotFoundError(`Complaint with ID '${complaintId}' not found during proof attachment`);
+      }
+
+      await AuditService.log({
+        userId: context.workerId,
+        action: 'COMPLAINT_PROOF_UPLOADED',
+        entity: 'Complaint',
+        entityId: complaintId,
+        newValues: {
+          mediaType: proofMediaDoc.mediaType,
+          url: proofMediaDoc.url,
+        },
+        ipAddress: context.ipAddress,
+        userAgent: context.userAgent,
+      });
+
+      const mappedComplaint = ComplaintService.mapDocToResult(updated);
+      const newlyAddedProof = mappedComplaint.media[mappedComplaint.media.length - 1];
+
+      try {
+        const notifService = new NotificationService();
+        await notifService.notifyProofUploaded(updated, context.workerId);
+      } catch (notifErr) {
+        logger.warn('Failed to dispatch notification for proof upload', {
+          complaintId,
+          error: (notifErr as Error).message,
+        });
+      }
+
+      return {
+        complaint: mappedComplaint,
+        proof: newlyAddedProof,
+      };
+    } catch (err) {
+      // Avoid orphaned media: clean up stored file if database write fails
+      try {
+        await this.storage.delete(storedFile.publicId);
+      } catch (cleanupErr) {
+        logger.warn('Failed to clean up stored proof file during rollback', {
+          publicId: storedFile.publicId,
+          error: (cleanupErr as Error).message,
+        });
+      }
+      throw err;
+    }
   }
 
   /**
@@ -673,6 +1187,19 @@ export class ComplaintService {
       context.actorRole,
       context.comment
     );
+
+    // Mandatory Resolution Proof validation before transition to RESOLVED
+    if (targetStatus === ComplaintStatus.RESOLVED) {
+      const hasResolutionProof = doc.media && doc.media.some(
+        (m: any) => m.mediaType === MediaType.RESOLUTION || m.mediaType === MediaType.AFTER
+      );
+      if (!hasResolutionProof) {
+        throw new ValidationError(
+          'Cannot resolve complaint without resolution proof. Please upload an after-resolution photograph before marking the complaint as resolved.',
+          'RESOLUTION_PROOF_REQUIRED'
+        );
+      }
+    }
 
     // Enforce worker active assignment authorization
     if (context.actorRole === Role.WORKER) {
@@ -732,8 +1259,13 @@ export class ComplaintService {
 
     const previousStatus = doc.status;
 
+    const findFilter: Record<string, unknown> = { _id: complaintId, status: previousStatus };
+    if (targetStatus === ComplaintStatus.RESOLVED) {
+      findFilter['media.mediaType'] = { $in: [MediaType.RESOLUTION, MediaType.AFTER] };
+    }
+
     const updated = await ComplaintModel.findOneAndUpdate(
-      { _id: complaintId, status: previousStatus },
+      findFilter,
       {
         $set: { status: targetStatus },
         $push: {
@@ -746,13 +1278,24 @@ export class ComplaintService {
           },
         },
       },
-      { new: true }
+      { returnDocument: 'after' }
     );
 
     if (!updated) {
       const exists = await ComplaintModel.findById(complaintId);
       if (!exists) {
         throw new NotFoundError(`Complaint with ID '${complaintId}' not found`);
+      }
+      if (targetStatus === ComplaintStatus.RESOLVED) {
+        const hasResolutionProof = exists.media && exists.media.some(
+          (m: any) => m.mediaType === MediaType.RESOLUTION || m.mediaType === MediaType.AFTER
+        );
+        if (!hasResolutionProof) {
+          throw new ValidationError(
+            'Cannot resolve complaint without resolution proof. Please upload an after-resolution photograph before marking the complaint as resolved.',
+            'RESOLUTION_PROOF_REQUIRED'
+          );
+        }
       }
       throw new ConflictError(
         `Complaint status has been concurrently modified from '${previousStatus}'. Please refresh and retry.`,
@@ -768,6 +1311,16 @@ export class ComplaintService {
       oldValues: { status: previousStatus },
       newValues: { status: targetStatus, comment: context.comment },
     });
+
+    try {
+      const notifService = new NotificationService();
+      await notifService.notifyStatusChanged(updated, previousStatus, targetStatus);
+    } catch (notifErr) {
+      logger.warn('Failed to dispatch notification for status update', {
+        complaintId: updated._id.toString(),
+        error: (notifErr as Error).message,
+      });
+    }
 
     return ComplaintService.mapDocToResult(updated);
   }
@@ -908,7 +1461,7 @@ export class ComplaintService {
             },
           },
         },
-        { new: true, ...sessionOpt }
+        { returnDocument: 'after', ...sessionOpt }
       );
 
       if (!updated) {
@@ -937,6 +1490,16 @@ export class ComplaintService {
           status: ComplaintStatus.ASSIGNED,
         },
       });
+
+      try {
+        const notifService = new NotificationService();
+        await notifService.notifyComplaintAssigned(updated, assignment.workerId, assignment.notes);
+      } catch (notifErr) {
+        logger.warn('Failed to dispatch notification for assignment', {
+          complaintId: updated._id.toString(),
+          error: (notifErr as Error).message,
+        });
+      }
 
       return ComplaintService.mapDocToResult(updated);
     } catch (error) {
@@ -1059,7 +1622,7 @@ export class ComplaintService {
       const primaryGuard = await ComplaintModel.findOneAndUpdate(
         { _id: primaryComplaintId, isDuplicate: false },
         { $inc: { __v: 1 } },
-        { new: true, ...sessionOpt }
+        { returnDocument: 'after', ...sessionOpt }
       );
 
       if (!primaryGuard) {
@@ -1092,8 +1655,28 @@ export class ComplaintService {
             },
           },
         },
-        { new: true, ...sessionOpt }
+        { returnDocument: 'after', ...sessionOpt }
       );
+
+      // Consistently register citizen upvote for primary complaint
+      try {
+        await UpvoteModel.create(
+          [
+            {
+              complaintId: primary._id,
+              citizenId: complaint.citizenId,
+            },
+          ],
+          sessionOpt
+        );
+        await ComplaintModel.findByIdAndUpdate(
+          primary._id,
+          { $inc: { upvoteCount: 1 } },
+          sessionOpt
+        );
+      } catch {
+        // If citizen already upvoted the primary complaint, maintain accurate count
+      }
 
       if (!updated) {
         const exists = await ComplaintModel.findById(complaintId, null, sessionOpt);
@@ -1154,5 +1737,225 @@ export class ComplaintService {
         }
       }
     }
+  }
+
+  /**
+   * Discovers candidate duplicate complaints within a geographic radius (default 100m)
+   * and time window (default 7 days) matching the same category.
+   * Traverses candidate duplicate links to ensure no duplicate chains are formed.
+   */
+  public async findDuplicateCandidate(
+    input: {
+      category: ComplaintCategory;
+      latitude: number;
+      longitude: number;
+    },
+    radiusMeters = DEFAULT_DUPLICATE_RADIUS_METRES,
+    windowDays = DEFAULT_DUPLICATE_TIME_WINDOW_DAYS,
+    excludeComplaintId?: mongoose.Types.ObjectId | string
+  ): Promise<any | null> {
+    if (!ComplaintModel || typeof ComplaintModel.find !== 'function') {
+      return null;
+    }
+
+    const timeWindowStart = new Date(Date.now() - windowDays * 24 * 60 * 60 * 1000);
+
+    const filter: any = {
+      category: input.category,
+      status: { $nin: [ComplaintStatus.REJECTED] },
+      createdAt: { $gte: timeWindowStart },
+      location: {
+        $geoWithin: {
+          $centerSphere: [
+            [input.longitude, input.latitude],
+            radiusMeters / 6371000,
+          ],
+        },
+      },
+    };
+
+    if (excludeComplaintId) {
+      filter._id = {
+        $ne: mongoose.Types.ObjectId.isValid(excludeComplaintId)
+          ? new mongoose.Types.ObjectId(excludeComplaintId)
+          : excludeComplaintId,
+      };
+    }
+
+    // Geospatial candidate discovery using 2dsphere index with $geoWithin $centerSphere
+    const candidates = await ComplaintModel.find(filter)
+      .sort({ createdAt: 1 })
+      .limit(20);
+
+    for (const candidate of candidates) {
+      if (excludeComplaintId && candidate._id.toString() === excludeComplaintId.toString()) {
+        continue;
+      }
+
+      const distance = calculateHaversineDistance(
+        input.latitude,
+        input.longitude,
+        candidate.latitude,
+        candidate.longitude
+      );
+
+      if (distance <= radiusMeters) {
+        // If candidate is already a duplicate, resolve its root primary complaint (no duplicate chaining)
+        if (candidate.isDuplicate && candidate.primaryComplaintId) {
+          const rootPrimary = await ComplaintModel.findById(candidate.primaryComplaintId);
+          if (rootPrimary && !rootPrimary.isDuplicate && rootPrimary.status !== ComplaintStatus.REJECTED) {
+            return rootPrimary;
+          }
+        } else if (!candidate.isDuplicate) {
+          return candidate;
+        }
+      }
+    }
+
+    return null;
+  }
+
+  /**
+   * Records an upvote on a complaint by an authenticated active citizen.
+   * Uses UpvoteModel compound unique index { complaintId: 1, citizenId: 1 } to prevent
+   * duplicate upvotes and ensure concurrency safety without lost updates.
+   */
+  public async upvoteComplaint(
+    complaintId: string,
+    citizenId: string
+  ): Promise<ComplaintSubmissionResult> {
+    if (!complaintId || !mongoose.Types.ObjectId.isValid(complaintId)) {
+      throw new ValidationError('Invalid complaint ID format', 'INVALID_COMPLAINT_ID');
+    }
+
+    if (!citizenId || !mongoose.Types.ObjectId.isValid(citizenId)) {
+      throw new ValidationError('Invalid citizen ID format', 'INVALID_CITIZEN_ID');
+    }
+
+    const citizen = await UserModel.findById(citizenId);
+    if (!citizen || !citizen.isActive) {
+      throw new ForbiddenError('Citizen account is inactive or not found', 'ACCOUNT_INACTIVE');
+    }
+    if (citizen.role !== Role.CITIZEN) {
+      throw new ForbiddenError('Only citizens can upvote complaints', 'FORBIDDEN');
+    }
+
+    const complaint = await ComplaintModel.findById(complaintId);
+    if (!complaint) {
+      throw new NotFoundError(`Complaint with ID '${complaintId}' not found`, 'COMPLAINT_NOT_FOUND');
+    }
+
+    const complaintObjId = new mongoose.Types.ObjectId(complaintId);
+    const citizenObjId = new mongoose.Types.ObjectId(citizenId);
+
+    // Primary Execution: When connected to MongoDB Replica Set, execute inside an ACID transaction
+    // with automatic retry on transient write conflicts via session.withTransaction().
+    if (mongoose.connection.readyState === 1) {
+      const session = await mongoose.startSession();
+      try {
+        let updatedDoc: any = null;
+        await session.withTransaction(async () => {
+          try {
+            await UpvoteModel.create(
+              [
+                {
+                  complaintId: complaintObjId,
+                  citizenId: citizenObjId,
+                },
+              ],
+              { session }
+            );
+          } catch (err: any) {
+            if (
+              err.code === 11000 ||
+              (err.message && err.message.includes('duplicate key')) ||
+              (err.message && err.message.includes('E11000'))
+            ) {
+              throw new ConflictError(
+                'You have already upvoted this complaint',
+                'ALREADY_UPVOTED'
+              );
+            }
+            throw err;
+          }
+
+          const updated = await ComplaintModel.findByIdAndUpdate(
+            complaintObjId,
+            { $inc: { upvoteCount: 1 } },
+            { returnDocument: 'after', session }
+          );
+
+          if (!updated) {
+            throw new NotFoundError(`Complaint with ID '${complaintId}' not found`);
+          }
+          updatedDoc = updated;
+        });
+
+        await AuditService.log({
+          userId: citizenId,
+          action: 'COMPLAINT_UPVOTED',
+          entity: 'Complaint',
+          entityId: complaintId,
+          newValues: { upvoteCount: updatedDoc.upvoteCount },
+        });
+
+        return ComplaintService.mapDocToResult(updatedDoc);
+      } finally {
+        await session.endSession().catch(() => {});
+      }
+    }
+
+    // Fallback Execution: Mock / unconnected unit test environments
+    try {
+      await UpvoteModel.create({
+        complaintId: complaintObjId,
+        citizenId: citizenObjId,
+      });
+    } catch (err: any) {
+      if (
+        err.code === 11000 ||
+        (err.message && err.message.includes('duplicate key')) ||
+        (err.message && err.message.includes('E11000'))
+      ) {
+        throw new ConflictError(
+          'You have already upvoted this complaint',
+          'ALREADY_UPVOTED'
+        );
+      }
+      throw err;
+    }
+
+    let updated;
+    try {
+      updated = await ComplaintModel.findByIdAndUpdate(
+        complaintObjId,
+        { $inc: { upvoteCount: 1 } },
+        { returnDocument: 'after' }
+      );
+    } catch (updateErr) {
+      await UpvoteModel.deleteOne({
+        complaintId: complaintObjId,
+        citizenId: citizenObjId,
+      }).catch(() => {});
+      throw updateErr;
+    }
+
+    if (!updated) {
+      await UpvoteModel.deleteOne({
+        complaintId: complaintObjId,
+        citizenId: citizenObjId,
+      }).catch(() => {});
+      throw new NotFoundError(`Complaint with ID '${complaintId}' not found`);
+    }
+
+    await AuditService.log({
+      userId: citizenId,
+      action: 'COMPLAINT_UPVOTED',
+      entity: 'Complaint',
+      entityId: complaintId,
+      newValues: { upvoteCount: updated.upvoteCount },
+    });
+
+    return ComplaintService.mapDocToResult(updated);
   }
 }

@@ -1,5 +1,4 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { Prisma, PrismaClient } from '@prisma/client';
 import mongoose from 'mongoose';
 import {
   ComplaintService,
@@ -17,6 +16,7 @@ import { Role } from '../../src/constants/roles.js';
 import { IStorageProvider, StoredFile } from '../../src/services/storage/storage.interface.js';
 import { getStorageProvider } from '../../src/services/storage/index.js';
 import { AuditService } from '../../src/services/audit.service.js';
+import { NotificationService } from '../../src/services/notification.service.js';
 import { AppError } from '../../src/utils/errors.js';
 import {
   ComplaintModel,
@@ -65,12 +65,25 @@ vi.mock('../../src/models/index.js', async (importOriginal) => {
     DepartmentModel: {
       findById: vi.fn(),
     },
+    NotificationModel: {
+      create: vi.fn().mockImplementation((dto) =>
+        Promise.resolve({
+          _id: new mongoose.Types.ObjectId(),
+          createdAt: new Date(),
+          isRead: false,
+          ...dto,
+        })
+      ),
+      find: vi.fn(),
+      findById: vi.fn(),
+      updateMany: vi.fn(),
+      countDocuments: vi.fn(),
+    },
   };
 });
 
 describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose M3)', () => {
   let mockStorage: IStorageProvider;
-  let mockPrisma: PrismaClient;
   let mockSession: {
     startTransaction: ReturnType<typeof vi.fn>;
     commitTransaction: ReturnType<typeof vi.fn>;
@@ -99,6 +112,11 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
   beforeEach(() => {
     vi.restoreAllMocks();
 
+    Object.defineProperty(mongoose.connection, 'readyState', {
+      value: 1,
+      configurable: true,
+    });
+
     mockStorage = {
       upload: vi.fn().mockImplementation(async (file: { buffer: Buffer; originalName: string; mimeType: string }) => {
         const id = `mock-${Date.now()}-${Math.random().toString(36).substring(2, 7)}.jpg`;
@@ -113,10 +131,6 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
       }),
       delete: vi.fn().mockResolvedValue(true),
     };
-
-    mockPrisma = {
-      $transaction: vi.fn(async (cb: (tx: any) => Promise<unknown>) => cb({})),
-    } as unknown as PrismaClient;
 
     // Default mock behavior for ComplaintModel.create
     vi.mocked(ComplaintModel.create).mockImplementation(async (data: any) => {
@@ -191,20 +205,22 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
     vi.spyOn(mongoose, 'startSession').mockResolvedValue(mockSession as any);
 
     vi.spyOn(AuditService, 'log').mockResolvedValue();
+    vi.spyOn(NotificationService.prototype, 'notifyComplaintSubmitted').mockResolvedValue();
+    vi.spyOn(NotificationService.prototype, 'notifyComplaintAssigned').mockResolvedValue();
+    vi.spyOn(NotificationService.prototype, 'notifyStatusChanged').mockResolvedValue();
+    vi.spyOn(NotificationService.prototype, 'notifyProofUploaded').mockResolvedValue();
   });
 
   describe('Constructor & Dependency Injection', () => {
-    it('should instantiate ComplaintService with default storage and prisma instances', () => {
+    it('should instantiate ComplaintService with default storage instance', () => {
       const service = new ComplaintService();
       expect(service).toBeInstanceOf(ComplaintService);
       expect(service.getStorageProvider()).toBe(getStorageProvider());
-      expect(service.getPrismaClient()).toBeDefined();
     });
 
-    it('should instantiate with injected mock storage and mock prisma', () => {
-      const service = new ComplaintService(mockStorage, mockPrisma);
+    it('should instantiate with injected mock storage', () => {
+      const service = new ComplaintService(mockStorage);
       expect(service.getStorageProvider()).toBe(mockStorage);
-      expect(service.getPrismaClient()).toBe(mockPrisma);
     });
 
     it('should maintain isolation between independent service instances', () => {
@@ -221,7 +237,7 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
 
   describe('Citizen Context Validation (Finding L-01)', () => {
     it('should reject submission when citizenId is empty string without calling storage or database', async () => {
-      const service = new ComplaintService(mockStorage, mockPrisma);
+      const service = new ComplaintService(mockStorage);
 
       const invalidContext = {
         ...sampleContext,
@@ -247,7 +263,7 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
     });
 
     it('should reject submission when citizenId is whitespace-only without calling storage or database', async () => {
-      const service = new ComplaintService(mockStorage, mockPrisma);
+      const service = new ComplaintService(mockStorage);
 
       const invalidContext = {
         ...sampleContext,
@@ -266,7 +282,7 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
     });
 
     it('should reject submission when citizenId is undefined or non-string without calling storage or database', async () => {
-      const service = new ComplaintService(mockStorage, mockPrisma);
+      const service = new ComplaintService(mockStorage);
 
       const invalidContext = {
         ...sampleContext,
@@ -286,7 +302,7 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
 
   describe('Successful Submission Flow', () => {
     it('should submit complaint without media files successfully', async () => {
-      const service = new ComplaintService(mockStorage, mockPrisma);
+      const service = new ComplaintService(mockStorage);
 
       const result = await service.submitComplaint(sampleInput, sampleContext);
 
@@ -336,7 +352,7 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
         size: 18,
       };
 
-      const service = new ComplaintService(mockStorage, mockPrisma);
+      const service = new ComplaintService(mockStorage);
       const result = await service.submitComplaint(sampleInput, {
         ...sampleContext,
         files: [mockFile],
@@ -361,7 +377,7 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
         { buffer: Buffer.from('img3'), originalname: 'pothole3.png', mimetype: 'image/png' },
       ];
 
-      const service = new ComplaintService(mockStorage, mockPrisma);
+      const service = new ComplaintService(mockStorage);
       await service.submitComplaint(sampleInput, {
         ...sampleContext,
         files: mockFiles,
@@ -381,7 +397,7 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
         longitude: 77.6000,
       };
 
-      const service = new ComplaintService(mockStorage, mockPrisma);
+      const service = new ComplaintService(mockStorage);
       await service.submitComplaint(inputWithoutOptionals, sampleContext);
 
       expect(ComplaintModel.create).toHaveBeenCalledWith(
@@ -403,7 +419,7 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
         mimetype: 'image/jpeg',
       };
 
-      const service = new ComplaintService(mockStorage, mockPrisma);
+      const service = new ComplaintService(mockStorage);
 
       await expect(
         service.submitComplaint(sampleInput, {
@@ -437,7 +453,7 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
         { buffer: Buffer.from('file3'), originalname: 'third.jpg', mimetype: 'image/jpeg' },
       ];
 
-      const service = new ComplaintService(mockStorage, mockPrisma);
+      const service = new ComplaintService(mockStorage);
 
       await expect(
         service.submitComplaint(sampleInput, {
@@ -480,7 +496,7 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
         { buffer: Buffer.from('file2'), originalname: 'second.jpg', mimetype: 'image/jpeg' },
       ];
 
-      const service = new ComplaintService(mockStorage, mockPrisma);
+      const service = new ComplaintService(mockStorage);
 
       // The original AppError(413) must be thrown, NOT the unlink error
       await expect(
@@ -506,7 +522,7 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
 
       vi.mocked(ComplaintModel.create).mockRejectedValue(new Error('Database connection lost'));
 
-      const service = new ComplaintService(mockStorage, mockPrisma);
+      const service = new ComplaintService(mockStorage);
 
       await expect(
         service.submitComplaint(sampleInput, {
@@ -533,7 +549,7 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
 
       vi.mocked(ComplaintModel.create).mockRejectedValue(new AppError('Citizen account is suspended', 403, 'FORBIDDEN'));
 
-      const service = new ComplaintService(mockStorage, mockPrisma);
+      const service = new ComplaintService(mockStorage);
 
       await expect(
         service.submitComplaint(sampleInput, {
@@ -559,7 +575,7 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
       vi.mocked(ComplaintModel.create).mockRejectedValue(new AppError('Database write conflict', 409, 'CONFLICT'));
       mockStorage.delete = vi.fn().mockRejectedValue(new Error('Unlink failed'));
 
-      const service = new ComplaintService(mockStorage, mockPrisma);
+      const service = new ComplaintService(mockStorage);
 
       await expect(
         service.submitComplaint(sampleInput, {
@@ -576,17 +592,6 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
       err.code = 11000;
       err.keyPattern = { trackingNumber: 1 };
       return err;
-    };
-
-    const makeP2002Error = (target: string[] | string) => {
-      return new Prisma.PrismaClientKnownRequestError(
-        'Unique constraint failed on the constraint: `complaints_trackingNumber_key`',
-        {
-          code: 'P2002',
-          clientVersion: '5.22.0',
-          meta: { target },
-        }
-      );
     };
 
     it('should retry on tracking number MongoDB 11000 collision and succeed on attempt 2 without re-uploading files', async () => {
@@ -633,7 +638,7 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
         } as any;
       });
 
-      const service = new ComplaintService(mockStorage, mockPrisma);
+      const service = new ComplaintService(mockStorage);
       const result = await service.submitComplaint(sampleInput, {
         ...sampleContext,
         files: [{ buffer: Buffer.from('data'), originalname: 'photo.jpg', mimetype: 'image/jpeg' }],
@@ -652,7 +657,7 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
       expect(ComplaintModel.create).toHaveBeenCalledTimes(2);
     });
 
-    it('should retry on tracking number P2002 collision and succeed on attempt 2 without re-uploading files', async () => {
+    it('should retry on tracking number collision detected via message string and succeed on attempt 2 without re-uploading files', async () => {
       const storedFile: StoredFile = {
         url: '/uploads/photo.jpg',
         publicId: 'photo.jpg',
@@ -663,13 +668,15 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
       };
       mockStorage.upload = vi.fn().mockResolvedValue(storedFile);
 
-      const trackingP2002 = makeP2002Error(['trackingNumber']);
+      // MongoDB 11000 error identified by message string when keyPattern is omitted
+      const trackingMsg11000: any = new Error('E11000 duplicate key error collection: complaints index: trackingNumber_1 dup key');
+      trackingMsg11000.code = 11000;
 
       let attemptCount = 0;
       vi.mocked(ComplaintModel.create).mockImplementation(async (data: any) => {
         attemptCount++;
         if (attemptCount === 1) {
-          throw trackingP2002;
+          throw trackingMsg11000;
         }
         return {
           _id: new mongoose.Types.ObjectId(validCitizenObjectId),
@@ -696,7 +703,7 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
         } as any;
       });
 
-      const service = new ComplaintService(mockStorage, mockPrisma);
+      const service = new ComplaintService(mockStorage);
       const result = await service.submitComplaint(sampleInput, {
         ...sampleContext,
         files: [{ buffer: Buffer.from('data'), originalname: 'photo.jpg', mimetype: 'image/jpeg' }],
@@ -743,7 +750,7 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
         } as any;
       });
 
-      const service = new ComplaintService(mockStorage, mockPrisma);
+      const service = new ComplaintService(mockStorage);
       const result = await service.submitComplaint(sampleInput, sampleContext);
 
       expect(result).toBeDefined();
@@ -765,7 +772,7 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
       const tracking11000 = makeMongo11000Error();
       vi.mocked(ComplaintModel.create).mockRejectedValue(tracking11000);
 
-      const service = new ComplaintService(mockStorage, mockPrisma);
+      const service = new ComplaintService(mockStorage);
 
       try {
         await service.submitComplaint(sampleInput, {
@@ -798,7 +805,7 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
 
       vi.mocked(ComplaintModel.create).mockRejectedValue(nonTracking11000);
 
-      const service = new ComplaintService(mockStorage, mockPrisma);
+      const service = new ComplaintService(mockStorage);
 
       await expect(service.submitComplaint(sampleInput, sampleContext)).rejects.toMatchObject({
         statusCode: 500,
@@ -812,7 +819,7 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
     it('should NOT retry on generic non-duplicate database errors', async () => {
       vi.mocked(ComplaintModel.create).mockRejectedValue(new Error('Connection timed out'));
 
-      const service = new ComplaintService(mockStorage, mockPrisma);
+      const service = new ComplaintService(mockStorage);
 
       await expect(service.submitComplaint(sampleInput, sampleContext)).rejects.toMatchObject({
         statusCode: 500,
@@ -860,7 +867,7 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
         } as any;
       });
 
-      const service = new ComplaintService(mockStorage, mockPrisma);
+      const service = new ComplaintService(mockStorage);
       await service.submitComplaint(sampleInput, sampleContext);
 
       expect(attempts).toBe(2);
@@ -870,17 +877,8 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
     });
   });
 
-  describe('Foreign Key Constraint Handling (Finding L-02)', () => {
-    it('should map P2003 on citizenId field_name to 400 CITIZEN_NOT_FOUND and clean up files', async () => {
-      const citizenP2003 = new Prisma.PrismaClientKnownRequestError(
-        'Foreign key constraint failed on the field: `citizenId`',
-        {
-          code: 'P2003',
-          clientVersion: '5.22.0',
-          meta: { field_name: 'citizenId' },
-        }
-      );
-
+  describe('Citizen Validation & Reference Integrity Handling', () => {
+    it('should map missing/nonexistent citizen lookup to 400 CITIZEN_NOT_FOUND and clean up files', async () => {
       mockStorage.upload = vi.fn().mockResolvedValue({
         url: '/uploads/photo.jpg',
         publicId: 'photo.jpg',
@@ -890,9 +888,10 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
         size: 100,
       });
 
-      vi.mocked(ComplaintModel.create).mockRejectedValue(citizenP2003);
+      // Citizen does not exist in UserModel
+      vi.mocked(UserModel.findById).mockResolvedValueOnce(null);
 
-      const service = new ComplaintService(mockStorage, mockPrisma);
+      const service = new ComplaintService(mockStorage);
 
       try {
         await service.submitComplaint(sampleInput, {
@@ -910,32 +909,14 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
 
       // Cleanup must occur
       expect(mockStorage.delete).toHaveBeenCalledWith('photo.jpg');
-      // No retry
-      expect(ComplaintModel.create).toHaveBeenCalledTimes(1);
+      // Document creation not attempted
+      expect(ComplaintModel.create).not.toHaveBeenCalled();
     });
 
-    it('should map P2003 on citizenId target array to 400 CITIZEN_NOT_FOUND', async () => {
-      const citizenP2003 = new Prisma.PrismaClientKnownRequestError(
-        'Foreign key constraint failed on target `citizenId`',
-        {
-          code: 'P2003',
-          clientVersion: '5.22.0',
-          meta: { target: ['citizenId'] },
-        }
-      );
+    it('should map nonexistent citizen to 400 CITIZEN_NOT_FOUND without files', async () => {
+      vi.mocked(UserModel.findById).mockResolvedValueOnce(null);
 
-      mockStorage.upload = vi.fn().mockResolvedValue({
-        url: '/uploads/photo.jpg',
-        publicId: 'photo.jpg',
-        filename: 'photo.jpg',
-        originalName: 'photo.jpg',
-        mimeType: 'image/jpeg',
-        size: 100,
-      });
-
-      vi.mocked(ComplaintModel.create).mockRejectedValue(citizenP2003);
-
-      const service = new ComplaintService(mockStorage, mockPrisma);
+      const service = new ComplaintService(mockStorage);
 
       await expect(service.submitComplaint(sampleInput, sampleContext)).rejects.toMatchObject({
         statusCode: 400,
@@ -943,19 +924,10 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
       });
     });
 
-    it('should NOT map P2003 on unrelated foreign keys (e.g. departmentId) to 400; keeps generic 500', async () => {
-      const unrelatedP2003 = new Prisma.PrismaClientKnownRequestError(
-        'Foreign key constraint failed on `departmentId`',
-        {
-          code: 'P2003',
-          clientVersion: '5.22.0',
-          meta: { field_name: 'departmentId' },
-        }
-      );
+    it('should NOT map unrelated database errors during complaint creation to 400; keeps generic 500', async () => {
+      vi.mocked(ComplaintModel.create).mockRejectedValue(new Error('Connection terminated unexpectedly'));
 
-      vi.mocked(ComplaintModel.create).mockRejectedValue(unrelatedP2003);
-
-      const service = new ComplaintService(mockStorage, mockPrisma);
+      const service = new ComplaintService(mockStorage);
 
       await expect(service.submitComplaint(sampleInput, sampleContext)).rejects.toMatchObject({
         statusCode: 500,
@@ -964,15 +936,6 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
     });
 
     it('should not mask CITIZEN_NOT_FOUND error if storage cleanup fails during rollback', async () => {
-      const citizenP2003 = new Prisma.PrismaClientKnownRequestError(
-        'Foreign key constraint failed on the field: `citizenId`',
-        {
-          code: 'P2003',
-          clientVersion: '5.22.0',
-          meta: { field_name: 'citizenId' },
-        }
-      );
-
       mockStorage.upload = vi.fn().mockResolvedValue({
         url: '/uploads/photo.jpg',
         publicId: 'photo.jpg',
@@ -982,10 +945,10 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
         size: 100,
       });
 
-      vi.mocked(ComplaintModel.create).mockRejectedValue(citizenP2003);
+      vi.mocked(UserModel.findById).mockResolvedValueOnce(null);
       mockStorage.delete = vi.fn().mockRejectedValue(new Error('EPERM: unlink failed'));
 
-      const service = new ComplaintService(mockStorage, mockPrisma);
+      const service = new ComplaintService(mockStorage);
 
       // Must throw 400 CITIZEN_NOT_FOUND, not the unlink error
       await expect(
@@ -1015,7 +978,7 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
       // Audit service throws an error
       vi.spyOn(AuditService, 'log').mockRejectedValue(new Error('Audit log database error'));
 
-      const service = new ComplaintService(mockStorage, mockPrisma);
+      const service = new ComplaintService(mockStorage);
 
       const result = await service.submitComplaint(sampleInput, {
         ...sampleContext,
@@ -1031,7 +994,7 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
     });
 
     it('should omit sensitive fields and coordinates from audit log payload', async () => {
-      const service = new ComplaintService(mockStorage, mockPrisma);
+      const service = new ComplaintService(mockStorage);
 
       await service.submitComplaint(sampleInput, sampleContext);
 
@@ -1090,7 +1053,7 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
     it('should retrieve complaint by tracking number successfully', async () => {
       vi.mocked(ComplaintModel.findOne).mockReturnValue(createMockQuery(mockDoc) as any);
 
-      const service = new ComplaintService(mockStorage, mockPrisma);
+      const service = new ComplaintService(mockStorage);
       const result = await service.getComplaintByTrackingNumber('CF-20261124-MOCK1234');
 
       expect(result).toBeDefined();
@@ -1101,7 +1064,7 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
     it('should return null when tracking number not found', async () => {
       vi.mocked(ComplaintModel.findOne).mockReturnValue(createMockQuery(null) as any);
 
-      const service = new ComplaintService(mockStorage, mockPrisma);
+      const service = new ComplaintService(mockStorage);
       const result = await service.getComplaintByTrackingNumber('CF-20261124-NOTFOUND');
       expect(result).toBeNull();
     });
@@ -1109,7 +1072,7 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
     it('should retrieve complaint by ID successfully', async () => {
       vi.mocked(ComplaintModel.findById).mockReturnValue(createMockQuery(mockDoc) as any);
 
-      const service = new ComplaintService(mockStorage, mockPrisma);
+      const service = new ComplaintService(mockStorage);
       const result = await service.getComplaintById(validCitizenObjectId);
 
       expect(result).toBeDefined();
@@ -1120,13 +1083,13 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
     it('should return null when ID not found', async () => {
       vi.mocked(ComplaintModel.findById).mockReturnValue(createMockQuery(null) as any);
 
-      const service = new ComplaintService(mockStorage, mockPrisma);
+      const service = new ComplaintService(mockStorage);
       const result = await service.getComplaintById(validCitizenObjectId);
       expect(result).toBeNull();
     });
 
     it('should return null when complaintId is empty string', async () => {
-      const service = new ComplaintService(mockStorage, mockPrisma);
+      const service = new ComplaintService(mockStorage);
       const result = await service.getComplaintById('');
       expect(result).toBeNull();
     });
@@ -1135,7 +1098,7 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
       vi.mocked(ComplaintModel.countDocuments).mockResolvedValue(1);
       vi.mocked(ComplaintModel.find).mockReturnValue(createMockQuery([mockDoc]) as any);
 
-      const service = new ComplaintService(mockStorage, mockPrisma);
+      const service = new ComplaintService(mockStorage);
       const result = await service.listCitizenComplaints(validCitizenObjectId, {
         page: 1,
         limit: 10,
@@ -1159,7 +1122,7 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
       vi.mocked(ComplaintModel.countDocuments).mockResolvedValue(1);
       vi.mocked(ComplaintModel.find).mockReturnValue(createMockQuery([mockDoc]) as any);
 
-      const service = new ComplaintService(mockStorage, mockPrisma);
+      const service = new ComplaintService(mockStorage);
       const result = await service.listDepartmentComplaints(deptId, { page: 1, limit: 10 });
 
       expect(result.complaints).toHaveLength(1);
@@ -1217,7 +1180,7 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
       vi.mocked(ComplaintModel.findById).mockResolvedValue(initialComplaint as any);
       vi.mocked(ComplaintModel.findOneAndUpdate).mockResolvedValue(updatedComplaint as any);
 
-      const service = new ComplaintService(mockStorage, mockPrisma);
+      const service = new ComplaintService(mockStorage);
       const context = {
         actorId: '65f1b1b1b1b1b1b1b1b1b1b1',
         actorRole: Role.AUTHORITY,
@@ -1233,7 +1196,7 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
           $set: expect.objectContaining({ status: ComplaintStatus.PENDING_REVIEW }),
           $push: expect.any(Object),
         }),
-        expect.objectContaining({ new: true })
+        expect.objectContaining({ returnDocument: 'after' })
       );
       expect(AuditService.log).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -1258,7 +1221,7 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
 
       vi.mocked(ComplaintModel.findOneAndUpdate).mockResolvedValue(null);
 
-      const service = new ComplaintService(mockStorage, mockPrisma);
+      const service = new ComplaintService(mockStorage);
       const context = {
         actorId: '65f1b1b1b1b1b1b1b1b1b1b1',
         actorRole: Role.AUTHORITY,
@@ -1283,7 +1246,7 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
 
       vi.mocked(ComplaintModel.findById).mockResolvedValue(initialComplaint as any);
 
-      const service = new ComplaintService(mockStorage, mockPrisma);
+      const service = new ComplaintService(mockStorage);
       const context = {
         actorId: '65f1b1b1b1b1b1b1b1b1b1b1',
         actorRole: Role.CITIZEN, // Citizen cannot move SUBMITTED -> RESOLVED
@@ -1300,7 +1263,7 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
     it('should throw 404 when updating non-existent complaint', async () => {
       vi.mocked(ComplaintModel.findById).mockResolvedValue(null);
 
-      const service = new ComplaintService(mockStorage, mockPrisma);
+      const service = new ComplaintService(mockStorage);
       const context = { actorId: '65f1b1b1b1b1b1b1b1b1b1b1', actorRole: Role.AUTHORITY };
 
       await expect(
@@ -1386,7 +1349,7 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
       vi.mocked(ComplaintModel.updateOne).mockResolvedValue({ acknowledged: true } as any);
       vi.mocked(ComplaintModel.findOneAndUpdate).mockResolvedValue(updatedComplaint as any);
 
-      const service = new ComplaintService(mockStorage, mockPrisma);
+      const service = new ComplaintService(mockStorage);
 
       const result = await service.assignComplaint(complaintId, {
         departmentId,
@@ -1400,7 +1363,7 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
       expect(ComplaintModel.findOneAndUpdate).toHaveBeenCalledWith(
         { _id: complaintId, status: ComplaintStatus.PENDING_REVIEW },
         expect.any(Object),
-        expect.objectContaining({ new: true })
+        expect.objectContaining({ returnDocument: 'after' })
       );
       expect(mockSession.commitTransaction).toHaveBeenCalled();
       expect(AuditService.log).toHaveBeenCalledWith(
@@ -1415,7 +1378,7 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
     it('should throw 404 when assigning a non-existent complaint', async () => {
       vi.mocked(ComplaintModel.findById).mockResolvedValue(null);
 
-      const service = new ComplaintService(mockStorage, mockPrisma);
+      const service = new ComplaintService(mockStorage);
 
       await expect(
         service.assignComplaint(validCitizenObjectId, {
@@ -1438,7 +1401,7 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
 
       vi.mocked(ComplaintModel.findById).mockResolvedValue(initialComplaint as any);
 
-      const service = new ComplaintService(mockStorage, mockPrisma);
+      const service = new ComplaintService(mockStorage);
 
       await expect(
         service.assignComplaint(complaintId, {
@@ -1462,7 +1425,7 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
       vi.mocked(ComplaintModel.findById).mockResolvedValue(initialComplaint as any);
       vi.mocked(UserModel.findById).mockResolvedValue(null);
 
-      const service = new ComplaintService(mockStorage, mockPrisma);
+      const service = new ComplaintService(mockStorage);
 
       await expect(
         service.assignComplaint(complaintId, {
@@ -1491,7 +1454,7 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
         isActive: false,
       } as any);
 
-      const service = new ComplaintService(mockStorage, mockPrisma);
+      const service = new ComplaintService(mockStorage);
 
       await expect(
         service.assignComplaint(complaintId, {
@@ -1520,7 +1483,7 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
         isActive: true,
       } as any);
 
-      const service = new ComplaintService(mockStorage, mockPrisma);
+      const service = new ComplaintService(mockStorage);
 
       await expect(
         service.assignComplaint(complaintId, {
@@ -1559,7 +1522,7 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
         departmentId: new mongoose.Types.ObjectId(differentDeptId),
       } as any);
 
-      const service = new ComplaintService(mockStorage, mockPrisma);
+      const service = new ComplaintService(mockStorage);
 
       await expect(
         service.assignComplaint(complaintId, {
@@ -1592,7 +1555,7 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
         departmentId: new mongoose.Types.ObjectId('65f1a2a2a2a2a2a2a2a2a2a2'),
       } as any);
 
-      const service = new ComplaintService(mockStorage, mockPrisma);
+      const service = new ComplaintService(mockStorage);
 
       await expect(
         service.assignComplaint(complaintId, {
@@ -1622,7 +1585,7 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
         isActive: true,
       } as any);
 
-      const service = new ComplaintService(mockStorage, mockPrisma);
+      const service = new ComplaintService(mockStorage);
 
       await expect(
         service.assignComplaint(complaintId, {
@@ -1656,7 +1619,7 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
       } as any);
       vi.mocked(DepartmentModel.findById).mockResolvedValue(null);
 
-      const service = new ComplaintService(mockStorage, mockPrisma);
+      const service = new ComplaintService(mockStorage);
 
       await expect(
         service.assignComplaint(complaintId, {
@@ -1694,7 +1657,7 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
         departmentId: null, // worker has no department
       } as any);
 
-      const service = new ComplaintService(mockStorage, mockPrisma);
+      const service = new ComplaintService(mockStorage);
 
       await expect(
         service.assignComplaint(complaintId, {
@@ -1749,7 +1712,7 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
       vi.mocked(ComplaintModel.updateOne).mockResolvedValue({ acknowledged: true } as any);
       vi.mocked(ComplaintModel.findOneAndUpdate).mockResolvedValue(updatedComplaint as any);
 
-      const service = new ComplaintService(mockStorage, mockPrisma);
+      const service = new ComplaintService(mockStorage);
 
       const result = await service.assignComplaint(complaintId, {
         workerId,
@@ -1799,7 +1762,7 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
       vi.mocked(ComplaintModel.updateOne).mockResolvedValue({ acknowledged: true } as any);
       vi.mocked(ComplaintModel.findOneAndUpdate).mockRejectedValue(new Error('Simulated write error during step 2'));
 
-      const service = new ComplaintService(mockStorage, mockPrisma);
+      const service = new ComplaintService(mockStorage);
 
       await expect(
         service.assignComplaint(complaintId, {
@@ -1856,7 +1819,7 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
         .mockResolvedValueOnce(targetComplaint as any);
       vi.mocked(ComplaintModel.findOneAndUpdate).mockResolvedValue(updatedComplaint as any);
 
-      const service = new ComplaintService(mockStorage, mockPrisma);
+      const service = new ComplaintService(mockStorage);
       const context = { actorId: '65f1b1b1b1b1b1b1b1b1b1b1', actorRole: Role.AUTHORITY };
 
       const result = await service.markAsDuplicate(complaintId, primaryId, context);
@@ -1867,7 +1830,7 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
       expect(ComplaintModel.findOneAndUpdate).toHaveBeenCalledWith(
         { _id: complaintId, status: ComplaintStatus.PENDING_REVIEW, isDuplicate: false },
         expect.any(Object),
-        expect.objectContaining({ new: true })
+        expect.objectContaining({ returnDocument: 'after' })
       );
       expect(AuditService.log).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -1884,7 +1847,7 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
 
       vi.mocked(ComplaintModel.findById).mockResolvedValueOnce(null);
 
-      const service = new ComplaintService(mockStorage, mockPrisma);
+      const service = new ComplaintService(mockStorage);
       const context = { actorId: '65f1b1b1b1b1b1b1b1b1b1b1', actorRole: Role.AUTHORITY };
 
       await expect(
@@ -1898,7 +1861,7 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
     it('should reject duplicate marking when complaintId is identical to primaryComplaintId', async () => {
       const complaintId = validCitizenObjectId;
 
-      const service = new ComplaintService(mockStorage, mockPrisma);
+      const service = new ComplaintService(mockStorage);
       const context = { actorId: '65f1b1b1b1b1b1b1b1b1b1b1', actorRole: Role.AUTHORITY };
 
       await expect(
@@ -1923,7 +1886,7 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
 
       vi.mocked(ComplaintModel.findById).mockResolvedValueOnce(primaryComplaint as any);
 
-      const service = new ComplaintService(mockStorage, mockPrisma);
+      const service = new ComplaintService(mockStorage);
       const context = { actorId: '65f1b1b1b1b1b1b1b1b1b1b1', actorRole: Role.AUTHORITY };
 
       await expect(
@@ -1956,7 +1919,7 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
         .mockResolvedValueOnce(primaryComplaint as any)
         .mockResolvedValueOnce(targetComplaint as any);
 
-      const service = new ComplaintService(mockStorage, mockPrisma);
+      const service = new ComplaintService(mockStorage);
       const context = { actorId: '65f1b1b1b1b1b1b1b1b1b1b1', actorRole: Role.AUTHORITY };
 
       await expect(
@@ -1996,7 +1959,7 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
         .mockResolvedValueOnce(primaryComplaint as any)
         .mockResolvedValueOnce(null);
 
-      const service = new ComplaintService(mockStorage, mockPrisma);
+      const service = new ComplaintService(mockStorage);
       const context = { actorId: '65f1b1b1b1b1b1b1b1b1b1b1', actorRole: Role.AUTHORITY };
 
       await expect(
@@ -2033,7 +1996,7 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
       // Primary guard fails (primary concurrently modified or marked as duplicate)
       vi.mocked(ComplaintModel.findOneAndUpdate).mockResolvedValueOnce(null);
 
-      const service = new ComplaintService(mockStorage, mockPrisma);
+      const service = new ComplaintService(mockStorage);
       const context = { actorId: '65f1b1b1b1b1b1b1b1b1b1b1', actorRole: Role.AUTHORITY };
 
       await expect(
@@ -2069,7 +2032,7 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
 
       vi.mocked(ComplaintModel.findOneAndUpdate).mockRejectedValueOnce(new Error('Simulated write failure'));
 
-      const service = new ComplaintService(mockStorage, mockPrisma);
+      const service = new ComplaintService(mockStorage);
       const context = { actorId: '65f1b1b1b1b1b1b1b1b1b1b1', actorRole: Role.AUTHORITY };
 
       await expect(

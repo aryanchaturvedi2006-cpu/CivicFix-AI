@@ -34,4 +34,5 @@ export enum EscalationLevel {
 export enum MediaType {
   INITIAL = 'INITIAL',
   RESOLUTION = 'RESOLUTION',
+  AFTER = 'AFTER',
 }

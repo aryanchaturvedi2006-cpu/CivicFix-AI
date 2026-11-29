@@ -15,7 +15,6 @@ const envSchema = z.object({
     .string()
     .min(1, 'MONGODB_URI is required')
     .default('mongodb://localhost:27017/civicfix_db?replicaSet=rs0&directConnection=true'),
-  DATABASE_URL: z.string().min(1, 'DATABASE_URL is required'),
 
   // Authentication & Security
   JWT_ACCESS_SECRET: z.string().min(32, 'JWT_ACCESS_SECRET must be at least 32 characters'),

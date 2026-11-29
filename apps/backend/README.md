@@ -1,40 +1,52 @@
 # CivicFix AI — Backend Service
 
-Production-grade backend service for the CivicFix AI Smart Civic Complaint Platform.
+Production-grade RESTful API service for the CivicFix AI Smart Civic Complaint Platform.
 
 ## Architecture Highlights
 
-* **Runtime & Framework**: Node.js (v20+ LTS) with Express.js and TypeScript
-* **Database & ORM**: PostgreSQL with Prisma ORM
-* **Authentication**: JWT with SHA-256 hashed refresh token storage, session rotation, and replay/reuse detection
-* **Validation**: Strict schema validation via Zod on request body, query, and params
-* **Security**: Helmet HTTP headers, CORS whitelisting, rate limiting (auth + global), bcrypt password hashing
-* **Error Handling**: Centralized exception middleware mapping domain errors to standard RFC-aligned envelopes
-* **Auditing**: Automatic mutation audit logging with credential redaction
-* **State Machine**: Centralized complaint lifecycle transition enforcement decoupled from SLA escalation
+* **Runtime & Framework**: Node.js (v20+ LTS) with Express.js and TypeScript.
+* **Database & ODM**: MongoDB 7 with Mongoose ODM, utilizing single-node replica set `rs0` for multi-document ACID transactions.
+* **Authentication**: JWT with SHA-256 hashed refresh token storage in MongoDB, session rotation, and reuse/replay detection.
+* **Role-Based Authorization (RBAC)**: Strict permission boundaries for `ADMIN`, `AUTHORITY`, `WORKER`, and `CITIZEN` roles.
+* **Complaint Subsystem**:
+  * Multipart intake with file signature verification and strict MIME type validation.
+  * Geographic coordinates validation within municipal bounding boxes.
+  * Centralized state machine lifecycle transitions decoupled from SLA escalations.
+  * Department isolation ensuring authority and worker access is scoped to assigned departments.
+  * Atomic duplicate complaint marking and resolution synchronization.
+* **Department & Worker Discovery API**:
+  * `GET /api/v1/departments` — List active municipal departments with SLA policies.
+  * `GET /api/v1/departments/:id` — Detailed department view with SLA configurations.
+  * `GET /api/v1/departments/:id/workers` — Active field workers assigned to specific departments for task dispatching.
+* **Admin Global Complaint Overview**:
+  * `GET /api/v1/complaints` — Global query endpoint with advanced filtering by department, status, priority, category, date boundaries, and full-text search.
+* **Validation**: Strict schema validation via Zod on request body, query parameters, and route params.
+* **Security & Hardening**: Helmet HTTP headers, CORS whitelisting, rate limiting (global, auth endpoints, and complaint intake with IP + citizen ID tracking), bcrypt password hashing.
+* **Centralized Error Handling**: Exception middleware mapping domain and database errors (e.g. Mongoose validation, CastError, MongoDB duplicate key error 11000) to standard RFC-aligned error envelopes.
+* **Audit Logging**: Automatic mutation audit logging via `AuditLogModel` with credential and secret redaction.
+* **Native Database Seeding**: Secure, idempotent Mongoose database seeder with strict production guardrails.
 
 ## Directory Structure
 
 ```
 apps/backend/
-├── prisma/
-│   ├── schema.prisma                  # PostgreSQL models, enums, relations & indexes
-│   └── seed.ts                        # Development database seeder
 ├── src/
-│   ├── config/                        # Typed environment and Prisma client
-│   ├── constants/                     # Roles, complaint statuses, categories, severities
-│   ├── controllers/                   # HTTP boundary controllers
-│   ├── middlewares/                   # Auth, RBAC, Validation, Rate limit, Error handling
+│   ├── config/                        # Typed environment and MongoDB connection lifecycle
+│   ├── constants/                     # Enums for roles, complaint statuses, categories, priorities
+│   ├── controllers/                   # HTTP boundary controllers (auth, complaint, department)
+│   ├── middlewares/                   # Auth, RBAC, Validation, Rate limit, Upload, Error handling
+│   ├── models/                        # Mongoose schemas & models (User, Complaint, Department, Session, AuditLog)
 │   ├── routes/                        # Express API route modules
-│   ├── services/                      # Business logic, token rotation, state machine, audit
-│   ├── types/                         # Express request augmentations & DTOs
-│   ├── utils/                         # Standard response builder, errors, logger
+│   ├── scripts/                       # Database scripts (native Mongoose seeder: seed.ts)
+│   ├── services/                      # Business logic (auth, complaint, department, token, storage)
+│   ├── types/                         # Express request augmentations and TypeScript DTOs
+│   ├── utils/                         # Standard response builder, AppError classes, date parsing, logger
 │   ├── validators/                    # Zod validation schemas
 │   ├── app.ts                         # Express application factory
 │   └── server.ts                      # Server lifecycle and graceful shutdown
-├── tests/                             # Comprehensive unit & integration tests
-│   ├── unit/                          # Unit tests (TokenService, StateMachine, Validators, Errors, RBAC)
-│   └── integration/                   # Integration tests (Health, Auth lifecycle & reuse detection)
+├── tests/                             # Unit & integration test suites (457 tests across 23 test files)
+│   ├── unit/                          # Unit tests (Services, Validators, Rate limiters, Models, Seeder, Utilities)
+│   └── integration/                   # Integration tests (Auth HTTP, Complaint HTTP, Department HTTP, Live MongoDB rs0)
 ├── tsconfig.json
 └── package.json
 ```
@@ -44,18 +56,17 @@ apps/backend/
 ### 1. Prerequisites
 * Node.js v20+ LTS
 * npm v10+
-* MongoDB v7+ with single-node replica set (local instance, Docker, or MongoDB Atlas)
-* PostgreSQL v15+ (transitional during MERN migration)
+* Docker & Docker Compose (or local MongoDB 7+ with replica set `rs0` enabled)
 
 ### 2. Configure Environment
 Copy `.env.example` to `.env`:
 ```bash
 cp .env.example .env
 ```
-Ensure `MONGODB_URI` and transitional `DATABASE_URL` are configured:
+
+Ensure `MONGODB_URI` points to the replica set:
 ```env
 MONGODB_URI=mongodb://localhost:27017/civicfix_db?replicaSet=rs0&directConnection=true
-DATABASE_URL=postgresql://civicfix:civicfix_secret@localhost:5432/civicfix_db?schema=public
 ```
 
 ### 3. Install Dependencies
@@ -63,72 +74,125 @@ DATABASE_URL=postgresql://civicfix:civicfix_secret@localhost:5432/civicfix_db?sc
 npm install
 ```
 
-### 4. Database Setup & Migrations
-Ensure database services are running (from project root run `docker compose -f infrastructure/docker-compose.yml up -d` to start both MongoDB with replica set `rs0` and PostgreSQL), then run:
+### 4. Start MongoDB Replica Set
+Start the MongoDB container using Docker Compose:
 ```bash
-# Generate Prisma Client
-npm run prisma:generate
-
-# Apply migrations
-npm run prisma:migrate
-
-# Seed development users and departments
-npm run prisma:seed
+docker compose -f ../../infrastructure/docker-compose.yml up -d
 ```
 
-### 5. Running the Application
+Verify that the replica set is operational:
+```bash
+docker exec civicfix-mongodb mongosh --port 27017 --quiet --eval "rs.status().ok"
+```
+
+### 5. Seed Database
+Run the native Mongoose database seeder:
+```bash
+npm run db:seed
+```
+
+### 6. Run the Application
 ```bash
 # Development mode with hot-reload
 npm run dev
 
-# Production build & start
+# Production build and start
 npm run build
 npm start
 ```
 
-### 6. Running Tests
+---
 
-#### Automated Test Suites
-The backend test suite is divided into isolated mocked tests and live MongoDB replica set integration tests:
+## Native Mongoose Database Seeder
 
-* **Mocked Unit & Integration Tests**: Fast, deterministic tests that mock database operations or execute in-memory.
-  * `tests/unit/upload.middleware.test.ts`: 14 tests (file count, size, MIME type, magic bytes, static serving).
-  * `tests/unit/complaint.service.test.ts`: 28 tests (complaint creation, rollback, tracking number collision retries, citizen FK handling).
-  * `tests/unit/auth.service.test.ts`: 13 tests (registration, login, profile, middleware).
-  * `tests/unit/token.service.test.ts`: 8 tests (hashing, JWT, expiration, production transaction safety).
-  * `tests/integration/auth.test.ts`: 15 tests (HTTP API authentication lifecycle with mocked models).
-  * `tests/integration/complaint.test.ts`: 23 tests (multipart complaint intake API).
+The native database seeder (`src/scripts/seed.ts`) initializes canonical municipal departments and administrative accounts.
 
-* **Real MongoDB Integration Tests** (`tests/integration/auth.mongo.test.ts`):
-  * 11 tests running against live MongoDB replica set `rs0` on an isolated test database (`civicfix_test_integration`).
-  * Validates atomic multi-document transactions, simultaneous write-conflict concurrency safety, token reuse detection, native MongoDB 11000 duplicate constraints, password `select: false` behavior, and audit log redaction.
-
-#### Running Tests Locally
+### Execution Command
 ```bash
-# Ensure MongoDB replica set is running
-docker compose -f ../../infrastructure/docker-compose.yml up -d
+npm run db:seed
+```
 
-# Run all test suites
+### Credential Configuration & Environment Variables
+
+| Variable | Environment | Description |
+|:---|:---|:---|
+| `SEED_ADMIN_PASSWORD` | All | Explicit password for the admin account (`admin@civicfix.gov`). |
+| `SEED_AUTHORITY_PASSWORD` | All | Explicit password for the authority officer (`officer.roads@civicfix.gov`). |
+| `SEED_WORKER_PASSWORD` | All | Explicit password for the field worker (`worker.roads@civicfix.gov`). |
+| `SEED_CITIZEN_PASSWORD` | Non-production | Explicit password for the sample citizen (`citizen@example.com`). |
+| `SEED_DEFAULT_PASSWORD` | Non-production only | Fallback password used in development when specific passwords are not set. |
+| `ALLOW_PRODUCTION_SEED` | Production only | Required flag (`true`) to permit seeding in production environments. |
+| `SEED_FORCE_UPDATE_DEPARTMENTS` | Non-production only | Flag (`true`) to force update department metadata and SLA configurations. |
+
+### Security & Production Guardrails
+1. **Production Authorization Gate**: When `NODE_ENV === 'production'`, seeding is blocked unless `ALLOW_PRODUCTION_SEED=true` is explicitly set.
+2. **Complexity Enforcement**: In production, each account requires an explicit individual password of at least 12 characters. Common dictionary patterns (such as `password`, `admin`, `123456`) are rejected.
+3. **No Production Fallback**: `SEED_DEFAULT_PASSWORD` is prohibited in production.
+4. **Sample Citizen Exclusion**: The sample citizen account (`citizen@example.com`) is flagged as not production-eligible and is omitted from production seeding.
+5. **Non-Destructive Idempotency**: By default, the seeder preserves existing user accounts and departments without modifying existing credentials or custom SLA policies.
+6. **No Force Updates in Production**: Setting `SEED_FORCE_UPDATE_DEPARTMENTS=true` in production throws an error immediately to prevent overwriting operational department configurations.
+7. **Secret Redaction**: Plaintext passwords and bcrypt password hashes are never written to standard logs or error messages.
+
+---
+
+## Notification APIs (M5.4)
+
+The backend provides persistent, real-time in-app notifications with database-level idempotency and strict user ownership enforcement:
+
+| Method | Endpoint | Access | Description |
+|:---|:---|:---|:---|
+| `GET` | `/api/v1/notifications` | Authenticated | Paginated notifications for current user (`page`, `limit`, `isRead`, `type`). |
+| `GET` | `/api/v1/notifications/unread-count` | Authenticated | Total count of unread notifications for current user. |
+| `PATCH` | `/api/v1/notifications/:id/read` | Authenticated | Mark a specific notification as read (returns 403 if owned by another user). |
+| `PATCH` | `/api/v1/notifications/read-all` | Authenticated | Mark all notifications as read for current user. |
+
+---
+
+## Testing Guide
+
+The test suite consists of 603 tests across 36 test files (including 81 live MongoDB replica set tests):
+
+### Automated Test Categories
+1. **Unit Tests (`tests/unit/`)**: Fast, isolated tests covering business logic, validators, rate limiters, storage abstractions, password hashing, SLA calculation, and notification service error isolation.
+2. **HTTP Integration Tests (`tests/integration/`)**: End-to-end route tests verifying controllers, validation middlewares, authentication guards, ownership checks, and response envelopes.
+3. **Live MongoDB Integration Tests (`tests/integration/*.mongo.test.ts`)**: Real integration tests executed against MongoDB replica set `rs0` on an isolated test database:
+   * Multi-document ACID transactions with automatic rollback on error.
+   * Concurrent token rotation race conditions and token replay detection.
+   * Native MongoDB 11000 duplicate key constraint enforcement.
+   * Atomic duplicate complaint linking and audit trail persistence.
+   * Atomic citizen upvotes and duplicate prevention.
+   * SLA deadline calculation, breach detection, and automatic escalation events.
+   * Notification persistence and partial unique index idempotency (`userId_1_idempotencyKey_1`).
+
+### Running Tests
+```bash
+# Run all tests (603 tests across 36 files)
 npm test
 
-# Run only the real MongoDB integration suite
-npm test -- tests/integration/auth.mongo.test.ts
+# Run unit tests only
+npx vitest run tests/unit/
 
-# Run tests with coverage
-npm run test:coverage
+# Run live MongoDB replica set integration tests
+npx vitest run tests/integration/*.mongo.test.ts
+
+# Run typecheck and linting
+npm run lint
+
+# Run production build check
+npm run build
 ```
 
-#### Running Tests in CI
-In continuous integration pipelines, ensure a single-node replica set is initialized before running tests:
-```bash
-# Example GitHub Actions step
-docker compose -f infrastructure/docker-compose.yml up -d
-npm test --prefix apps/backend
-```
+---
 
 ## Seeded Development Accounts
-The seed script provisions default accounts (password: `CivicFix@2026`):
-* Admin: `admin@civicfix.gov`
-* Authority Officer: `officer.roads@civicfix.gov`
-* Field Worker: `worker.roads@civicfix.gov`
-* Citizen: `citizen@example.com`
+
+In development environments, default accounts are provisioned for testing:
+
+| Email | Role | Department | Description |
+|:---|:---|:---|:---|
+| `admin@civicfix.gov` | `ADMIN` | — | Platform administrator with global access to all complaints and departments. |
+| `officer.roads@civicfix.gov` | `AUTHORITY` | `ROADS` | Department officer managing road infrastructure complaints and worker dispatching. |
+| `worker.roads@civicfix.gov` | `WORKER` | `ROADS` | Field worker assigned to investigate and resolve road infrastructure issues. |
+| `citizen@example.com` | `CITIZEN` | — | Sample citizen account for testing complaint intake and status tracking. |
+
+*Note: In development, passwords are set via `SEED_DEFAULT_PASSWORD` or individual variables in `.env`. Actual credentials must never be committed to source control.*

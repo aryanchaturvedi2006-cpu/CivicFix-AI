@@ -44,6 +44,7 @@ function defaultFileFilter(
 
 export interface UploadOptions {
   fieldName?: string;
+  allowedFieldNames?: string[];
   maxCount?: number;
   maxFileSize?: number;
 }
@@ -53,6 +54,7 @@ export interface UploadOptions {
  */
 export function createUploadMiddleware(options: UploadOptions = {}) {
   const fieldName = options.fieldName || 'images';
+  const allowedFieldNames = options.allowedFieldNames;
   const maxCount = options.maxCount ?? MAX_FILE_COUNT;
   const maxFileSize = options.maxFileSize ?? MAX_FILE_SIZE;
 
@@ -66,7 +68,9 @@ export function createUploadMiddleware(options: UploadOptions = {}) {
   });
 
   return (req: Request, res: Response, next: NextFunction): void => {
-    const uploadHandler = uploadInstance.array(fieldName, maxCount);
+    const uploadHandler = allowedFieldNames && allowedFieldNames.length > 0
+      ? uploadInstance.fields(allowedFieldNames.map((name) => ({ name, maxCount })))
+      : uploadInstance.array(fieldName, maxCount);
 
     uploadHandler(req, res, (err: unknown) => {
       if (err) {
@@ -84,9 +88,10 @@ export function createUploadMiddleware(options: UploadOptions = {}) {
             );
           }
           if (err.code === 'LIMIT_UNEXPECTED_FILE') {
+            const allowedDesc = allowedFieldNames ? allowedFieldNames.join("' or '") : fieldName;
             return next(
               new ValidationError(
-                `Unexpected field '${err.field || 'unknown'}'. Please submit files under the '${fieldName}' field with a maximum of ${maxCount} files.`
+                `Unexpected field '${err.field || 'unknown'}'. Please submit files under the '${allowedDesc}' field with a maximum of ${maxCount} files.`
               )
             );
           }
@@ -95,6 +100,27 @@ export function createUploadMiddleware(options: UploadOptions = {}) {
 
         // Pass along validation errors or other handled errors
         return next(err);
+      }
+
+      // Normalize req.files if uploadInstance.fields was used
+      if (req.files && !Array.isArray(req.files)) {
+        const flattened: Express.Multer.File[] = [];
+        for (const key of Object.keys(req.files)) {
+          const list = (req.files as Record<string, Express.Multer.File[]>)[key];
+          if (Array.isArray(list)) {
+            flattened.push(...list);
+          }
+        }
+        req.files = flattened;
+        if (flattened.length > 0 && !req.file) {
+          req.file = flattened[0];
+        }
+      }
+
+      if (Array.isArray(req.files) && req.files.length > maxCount) {
+        return next(
+          new ValidationError(`Cannot upload more than ${maxCount} image(s)`)
+        );
       }
 
       // Inspect actual magic bytes for every file present in req.files
@@ -144,4 +170,14 @@ export const uploadComplaintImages = createUploadMiddleware({
   fieldName: 'images',
   maxCount: MAX_FILE_COUNT,
   maxFileSize: MAX_FILE_SIZE,
+});
+
+/**
+ * Resolution proof upload middleware for field workers.
+ * Accepts a single after-resolution photograph under 'proof' or 'image' field, maximum 5MB.
+ */
+export const uploadResolutionProof = createUploadMiddleware({
+  allowedFieldNames: ['proof', 'image'],
+  maxCount: 1,
+  maxFileSize: 5 * 1024 * 1024, // 5MB
 });

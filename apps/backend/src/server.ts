@@ -1,7 +1,8 @@
 import { createApp } from './app.js';
 import { env } from './config/env.js';
-import { prisma } from './config/prisma.js';
 import { connectDatabase, disconnectDatabase } from './config/database.js';
+import { SlaSchedulerService } from './services/scheduler.service.js';
+import { NotificationService } from './services/notification.service.js';
 import { logger } from './utils/logger.util.js';
 
 const app = createApp();
@@ -14,13 +15,11 @@ async function startServer(): Promise<void> {
     logger.error('Failed to establish MongoDB connection on startup', error);
   }
 
-  // Connect to PostgreSQL via Prisma (Transitional)
-  try {
-    await prisma.$connect();
-    logger.info('Prisma PostgreSQL connection established successfully');
-  } catch (error) {
-    logger.error('Failed to establish Prisma database connection on startup', error);
-  }
+  // Initialize notification service event subscribers
+  NotificationService.init();
+
+  // Start background SLA evaluation scheduler
+  SlaSchedulerService.getInstance().start();
 
   const server = app.listen(env.PORT, () => {
     logger.info(`CivicFix AI Backend service running on port ${env.PORT} in [${env.NODE_ENV}] mode`);
@@ -32,14 +31,14 @@ async function startServer(): Promise<void> {
   async function gracefulShutdown(signal: string): Promise<void> {
     logger.info(`Received ${signal}. Starting graceful shutdown...`);
 
+    // Stop background scheduler cleanly
+    SlaSchedulerService.getInstance().stop();
+
     server.close(async () => {
-      logger.info('HTTP server closed. Disconnecting database clients...');
+      logger.info('HTTP server closed. Disconnecting database client...');
       try {
-        await Promise.allSettled([
-          disconnectDatabase(),
-          prisma.$disconnect(),
-        ]);
-        logger.info('Database connections disconnected cleanly. Process exiting.');
+        await disconnectDatabase();
+        logger.info('Database connection disconnected cleanly. Process exiting.');
         process.exit(0);
       } catch (err) {
         logger.error('Error during database disconnect', err);

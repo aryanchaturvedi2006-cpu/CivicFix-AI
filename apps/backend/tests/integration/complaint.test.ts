@@ -1,9 +1,8 @@
 import { describe, it, expect, vi, beforeEach, beforeAll, afterAll } from 'vitest';
 import request from 'supertest';
 import { createApp } from '../../src/app.js';
-import { prisma } from '../../src/config/prisma.js';
 import { Role } from '../../src/constants/roles.js';
-import { ComplaintStatus } from '../../src/constants/status.js';
+import { ComplaintCategory, ComplaintStatus, SeverityLevel } from '../../src/constants/status.js';
 import { TokenService } from '../../src/services/token.service.js';
 import { IStorageProvider, StoredFile } from '../../src/services/storage/storage.interface.js';
 import { setStorageProvider } from '../../src/services/storage/index.js';
@@ -12,18 +11,6 @@ import { ConflictError, ValidationError } from '../../src/utils/errors.js';
 
 import mongoose from 'mongoose';
 import { ComplaintModel, UserModel, AuditLogModel } from '../../src/models/index.js';
-
-// Mock Prisma
-vi.mock('../../src/config/prisma.js', () => {
-  return {
-    prisma: {
-      $transaction: vi.fn(),
-      auditLog: {
-        create: vi.fn().mockResolvedValue({}),
-      },
-    },
-  };
-});
 
 // Mock Mongoose models (migrated in M2 and M3)
 vi.mock('../../src/models/index.js', async (importOriginal) => {
@@ -71,40 +58,6 @@ describe('Complaint Intake API Integration Tests (POST /api/v1/complaints)', () 
   let lastCreatedComplaint: any = null;
   let lastCreatedMedia: any[] = [];
 
-  const mockTx = {
-    complaint: {
-      create: vi.fn().mockImplementation(async ({ data }) => {
-        lastCreatedComplaint = {
-          id: 'cmp-test-' + Math.random().toString(36).substring(2, 9),
-          ...data,
-          createdAt: new Date(),
-          updatedAt: new Date(),
-        };
-        return lastCreatedComplaint;
-      }),
-      findUniqueOrThrow: vi.fn().mockImplementation(async ({ where }) => {
-        return {
-          ...lastCreatedComplaint,
-          id: where.id || lastCreatedComplaint?.id,
-          media: lastCreatedMedia,
-        };
-      }),
-    },
-    complaintMedia: {
-      createMany: vi.fn().mockImplementation(async ({ data }) => {
-        lastCreatedMedia = data.map((item: any, idx: number) => ({
-          id: `med-${idx + 1}`,
-          ...item,
-          createdAt: new Date(),
-        }));
-        return { count: data.length };
-      }),
-    },
-    complaintStatusHistory: {
-      create: vi.fn().mockResolvedValue({ id: 'hist-1' }),
-    },
-  };
-
   function getAccessToken(userId: string, role: Role = Role.CITIZEN, departmentId: string | null = null): string {
     return TokenService.generateAccessToken({
       sub: userId,
@@ -142,7 +95,6 @@ describe('Complaint Intake API Integration Tests (POST /api/v1/complaints)', () 
     vi.clearAllMocks();
     lastCreatedComplaint = null;
     lastCreatedMedia = [];
-    (prisma.$transaction as any).mockImplementation(async (cb: (tx: any) => Promise<any>) => cb(mockTx));
     ComplaintController.setService(null);
 
     vi.mocked(UserModel.findById).mockResolvedValue({
@@ -640,7 +592,6 @@ describe('Complaint Intake API Integration Tests (POST /api/v1/complaints)', () 
 
       // Force database transaction / document creation to fail
       vi.mocked(ComplaintModel.create).mockRejectedValueOnce(new Error('Fatal database connection drop'));
-      (prisma.$transaction as any).mockRejectedValueOnce(new Error('Fatal database connection drop'));
 
       const res = await request(app)
         .post('/api/v1/complaints')
@@ -918,6 +869,71 @@ describe('Complaint Intake API Integration Tests (POST /api/v1/complaints)', () 
 
       expect(res.status).toBe(403);
       expect(res.body.error.code).toBe('FORBIDDEN');
+    });
+
+    it('should allow tracking lookups within rate limit and set standard rate limit headers', async () => {
+      const mockService = {
+        getComplaintByTrackingNumber: vi.fn().mockResolvedValue(sampleComplaint),
+      };
+      ComplaintController.setService(mockService as any);
+
+      const token = getAccessToken(citizenId, Role.CITIZEN);
+      const testIp = '198.51.100.201';
+
+      const res = await request(app)
+        .get(`/api/v1/complaints/tracking/${trackingNumber}`)
+        .set('Authorization', `Bearer ${token}`)
+        .set('X-Forwarded-For', testIp);
+
+      expect(res.status).toBe(200);
+      expect(res.body.success).toBe(true);
+      expect(res.headers['ratelimit-limit']).toBe('30');
+      expect(res.headers['ratelimit-remaining']).toBeDefined();
+    });
+
+    it('should return 429 TOO_MANY_REQUESTS when tracking lookup rate limit is exceeded', async () => {
+      const mockService = {
+        getComplaintByTrackingNumber: vi.fn().mockResolvedValue(sampleComplaint),
+      };
+      ComplaintController.setService(mockService as any);
+
+      const token = getAccessToken(citizenId, Role.CITIZEN);
+      const testIp = '198.51.100.202';
+
+      let lastRes: any;
+      for (let i = 0; i < 31; i++) {
+        lastRes = await request(app)
+          .get(`/api/v1/complaints/tracking/${trackingNumber}`)
+          .set('Authorization', `Bearer ${token}`)
+          .set('X-Forwarded-For', testIp);
+        if (lastRes.status === 429) break;
+      }
+
+      expect(lastRes.status).toBe(429);
+      expect(lastRes.body.success).toBe(false);
+      expect(lastRes.body.error.code).toBe('TOO_MANY_REQUESTS');
+      expect(lastRes.body.error.message).toContain('Too many tracking lookup requests');
+    });
+
+    it('should not affect unrelated complaint endpoints when tracking rate limit is exceeded for an IP', async () => {
+      const mockService = {
+        getComplaintByTrackingNumber: vi.fn().mockResolvedValue(sampleComplaint),
+        getComplaintById: vi.fn().mockResolvedValue(sampleComplaint),
+      };
+      ComplaintController.setService(mockService as any);
+
+      const token = getAccessToken(citizenId, Role.CITIZEN);
+      const testIp = '198.51.100.202'; // Already rate-limited on tracking lookup
+
+      // Direct lookup by ID must remain unaffected
+      const idRes = await request(app)
+        .get(`/api/v1/complaints/${sampleComplaint.id}`)
+        .set('Authorization', `Bearer ${token}`)
+        .set('X-Forwarded-For', testIp);
+
+      expect(idRes.status).toBe(200);
+      expect(idRes.body.success).toBe(true);
+      expect(idRes.body.data.id).toBe(sampleComplaint.id);
     });
   });
 
@@ -1822,6 +1838,447 @@ describe('Complaint Intake API Integration Tests (POST /api/v1/complaints)', () 
         .set('Authorization', `Bearer ${token}`);
       expect(res4.status).toBe(400);
       expect(res4.body.error.code).toBe('VALIDATION_ERROR');
+    });
+  });
+
+  describe('GET /api/v1/complaints (Admin Global Overview & Advanced Filtering — M4B Phase 3)', () => {
+    const adminId = 'usr-admin-global';
+    const citizenId = 'usr-citizen-filter';
+    const deptId = '65f1a2a2a2a2a2a2a2a2a2a2';
+
+    it('1. should allow ADMIN to list global complaints with pagination metadata', async () => {
+      const mockComplaints = [
+        {
+          id: '65f1b1b1b1b1b1b1b1b1b1b1',
+          trackingNumber: 'CF-20261124-GLOBAL1',
+          citizenId: 'usr-1',
+          departmentId: deptId,
+          title: 'Global Pothole',
+          category: ComplaintCategory.ROAD_DAMAGE,
+          severity: SeverityLevel.HIGH,
+          status: ComplaintStatus.SUBMITTED,
+        },
+        {
+          id: '65f1b1b1b1b1b1b1b1b1b1b2',
+          trackingNumber: 'CF-20261124-GLOBAL2',
+          citizenId: 'usr-2',
+          departmentId: null,
+          title: 'Unrouted Waste Dump',
+          category: ComplaintCategory.GARBAGE,
+          severity: SeverityLevel.MEDIUM,
+          status: ComplaintStatus.SUBMITTED,
+        },
+      ];
+
+      const mockService = {
+        listAllComplaints: vi.fn().mockResolvedValue({
+          complaints: mockComplaints,
+          total: 2,
+          page: 1,
+          limit: 10,
+        }),
+      };
+      ComplaintController.setService(mockService as any);
+
+      const adminToken = getAccessToken(adminId, Role.ADMIN);
+      const res = await request(app)
+        .get('/api/v1/complaints?page=1&limit=10')
+        .set('Authorization', `Bearer ${adminToken}`);
+
+      expect(res.status).toBe(200);
+      expect(res.body.success).toBe(true);
+      expect(res.body.data).toHaveLength(2);
+      expect(res.body.meta).toMatchObject({
+        page: 1,
+        limit: 10,
+        total: 2,
+        totalPages: 1,
+      });
+      expect(mockService.listAllComplaints).toHaveBeenCalledWith(
+        expect.objectContaining({ page: 1, limit: 10 })
+      );
+    });
+
+    it('2. should reject non-admin roles: CITIZEN with 403 FORBIDDEN', async () => {
+      const token = getAccessToken('usr-citizen', Role.CITIZEN);
+      const res = await request(app)
+        .get('/api/v1/complaints')
+        .set('Authorization', `Bearer ${token}`);
+
+      expect(res.status).toBe(403);
+      expect(res.body.success).toBe(false);
+      expect(res.body.error.code).toBe('FORBIDDEN');
+    });
+
+    it('3. should reject non-admin roles: WORKER with 403 FORBIDDEN', async () => {
+      const token = getAccessToken('usr-worker', Role.WORKER, deptId);
+      const res = await request(app)
+        .get('/api/v1/complaints')
+        .set('Authorization', `Bearer ${token}`);
+
+      expect(res.status).toBe(403);
+      expect(res.body.success).toBe(false);
+      expect(res.body.error.code).toBe('FORBIDDEN');
+    });
+
+    it('4. should reject non-admin roles: AUTHORITY with 403 FORBIDDEN', async () => {
+      const token = getAccessToken('usr-auth', Role.AUTHORITY, deptId);
+      const res = await request(app)
+        .get('/api/v1/complaints')
+        .set('Authorization', `Bearer ${token}`);
+
+      expect(res.status).toBe(403);
+      expect(res.body.success).toBe(false);
+      expect(res.body.error.code).toBe('FORBIDDEN');
+    });
+
+    it('5. should reject unauthenticated requests with 401 UNAUTHORIZED', async () => {
+      const res = await request(app).get('/api/v1/complaints');
+      expect(res.status).toBe(401);
+      expect(res.body.success).toBe(false);
+      expect(res.body.error.code).toBe('UNAUTHORIZED');
+    });
+
+    it('6. should reject deactivated admin account with 403 ACCOUNT_DEACTIVATED', async () => {
+      const inactiveAdminId = new mongoose.Types.ObjectId().toString();
+      vi.mocked(UserModel.findById).mockReturnValue({
+        select: vi.fn().mockReturnValue({
+          lean: vi.fn().mockResolvedValue({ _id: inactiveAdminId, isActive: false }),
+        }),
+      } as any);
+
+      const token = getAccessToken(inactiveAdminId, Role.ADMIN);
+      const res = await request(app)
+        .get('/api/v1/complaints')
+        .set('Authorization', `Bearer ${token}`);
+
+      expect(res.status).toBe(403);
+      expect(res.body.error.code).toBe('ACCOUNT_DEACTIVATED');
+    });
+
+    it('7. should support unrouted complaints filter (?unrouted=true)', async () => {
+      const mockService = {
+        listAllComplaints: vi.fn().mockResolvedValue({
+          complaints: [],
+          total: 0,
+          page: 1,
+          limit: 10,
+        }),
+      };
+      ComplaintController.setService(mockService as any);
+
+      const adminToken = getAccessToken(adminId, Role.ADMIN);
+      const res = await request(app)
+        .get('/api/v1/complaints?unrouted=true')
+        .set('Authorization', `Bearer ${adminToken}`);
+
+      expect(res.status).toBe(200);
+      expect(mockService.listAllComplaints).toHaveBeenCalledWith(
+        expect.objectContaining({ unrouted: true })
+      );
+    });
+
+    it('8. should support specific departmentId filter (?departmentId=...)', async () => {
+      const mockService = {
+        listAllComplaints: vi.fn().mockResolvedValue({
+          complaints: [],
+          total: 0,
+          page: 1,
+          limit: 10,
+        }),
+      };
+      ComplaintController.setService(mockService as any);
+
+      const adminToken = getAccessToken(adminId, Role.ADMIN);
+      const res = await request(app)
+        .get(`/api/v1/complaints?departmentId=${deptId}`)
+        .set('Authorization', `Bearer ${adminToken}`);
+
+      expect(res.status).toBe(200);
+      expect(mockService.listAllComplaints).toHaveBeenCalledWith(
+        expect.objectContaining({ departmentId: deptId })
+      );
+    });
+
+    it('9. should support category filter (?category=ROAD_DAMAGE)', async () => {
+      const mockService = {
+        listAllComplaints: vi.fn().mockResolvedValue({
+          complaints: [],
+          total: 0,
+          page: 1,
+          limit: 10,
+        }),
+      };
+      ComplaintController.setService(mockService as any);
+
+      const adminToken = getAccessToken(adminId, Role.ADMIN);
+      const res = await request(app)
+        .get('/api/v1/complaints?category=ROAD_DAMAGE')
+        .set('Authorization', `Bearer ${adminToken}`);
+
+      expect(res.status).toBe(200);
+      expect(mockService.listAllComplaints).toHaveBeenCalledWith(
+        expect.objectContaining({ category: ComplaintCategory.ROAD_DAMAGE })
+      );
+    });
+
+    it('10. should support severity filter (?severity=CRITICAL)', async () => {
+      const mockService = {
+        listAllComplaints: vi.fn().mockResolvedValue({
+          complaints: [],
+          total: 0,
+          page: 1,
+          limit: 10,
+        }),
+      };
+      ComplaintController.setService(mockService as any);
+
+      const adminToken = getAccessToken(adminId, Role.ADMIN);
+      const res = await request(app)
+        .get('/api/v1/complaints?severity=CRITICAL')
+        .set('Authorization', `Bearer ${adminToken}`);
+
+      expect(res.status).toBe(200);
+      expect(mockService.listAllComplaints).toHaveBeenCalledWith(
+        expect.objectContaining({ severity: SeverityLevel.CRITICAL })
+      );
+    });
+
+    it('11. should support status filter (?status=ASSIGNED)', async () => {
+      const mockService = {
+        listAllComplaints: vi.fn().mockResolvedValue({
+          complaints: [],
+          total: 0,
+          page: 1,
+          limit: 10,
+        }),
+      };
+      ComplaintController.setService(mockService as any);
+
+      const adminToken = getAccessToken(adminId, Role.ADMIN);
+      const res = await request(app)
+        .get('/api/v1/complaints?status=ASSIGNED')
+        .set('Authorization', `Bearer ${adminToken}`);
+
+      expect(res.status).toBe(200);
+      expect(mockService.listAllComplaints).toHaveBeenCalledWith(
+        expect.objectContaining({ status: ComplaintStatus.ASSIGNED })
+      );
+    });
+
+    it('12. should support valid date range filtering (?from=2026-01-01&to=2026-01-31)', async () => {
+      const mockService = {
+        listAllComplaints: vi.fn().mockResolvedValue({
+          complaints: [],
+          total: 0,
+          page: 1,
+          limit: 10,
+        }),
+      };
+      ComplaintController.setService(mockService as any);
+
+      const adminToken = getAccessToken(adminId, Role.ADMIN);
+      const res = await request(app)
+        .get('/api/v1/complaints?from=2026-01-01&to=2026-01-31')
+        .set('Authorization', `Bearer ${adminToken}`);
+
+      expect(res.status).toBe(200);
+      expect(mockService.listAllComplaints).toHaveBeenCalledWith(
+        expect.objectContaining({ from: '2026-01-01', to: '2026-01-31' })
+      );
+    });
+
+    it('13. should reject invalid date range where from is later than to with 400 VALIDATION_ERROR', async () => {
+      const adminToken = getAccessToken(adminId, Role.ADMIN);
+      const res = await request(app)
+        .get('/api/v1/complaints?from=2026-02-01&to=2026-01-01')
+        .set('Authorization', `Bearer ${adminToken}`);
+
+      expect(res.status).toBe(400);
+      expect(res.body.success).toBe(false);
+      expect(res.body.error.code).toBe('VALIDATION_ERROR');
+    });
+
+    it('14. should reject malformed date strings with 400 VALIDATION_ERROR', async () => {
+      const adminToken = getAccessToken(adminId, Role.ADMIN);
+      const res = await request(app)
+        .get('/api/v1/complaints?from=not-a-valid-date')
+        .set('Authorization', `Bearer ${adminToken}`);
+
+      expect(res.status).toBe(400);
+      expect(res.body.success).toBe(false);
+      expect(res.body.error.code).toBe('VALIDATION_ERROR');
+    });
+
+    it('15. should reject invalid enum values with 400 VALIDATION_ERROR', async () => {
+      const adminToken = getAccessToken(adminId, Role.ADMIN);
+      const res = await request(app)
+        .get('/api/v1/complaints?category=NON_EXISTENT_CATEGORY')
+        .set('Authorization', `Bearer ${adminToken}`);
+
+      expect(res.status).toBe(400);
+      expect(res.body.success).toBe(false);
+      expect(res.body.error.code).toBe('VALIDATION_ERROR');
+    });
+
+    it('16. should support keyword search across complaint text fields', async () => {
+      const mockService = {
+        listAllComplaints: vi.fn().mockResolvedValue({
+          complaints: [],
+          total: 0,
+          page: 1,
+          limit: 10,
+        }),
+      };
+      ComplaintController.setService(mockService as any);
+
+      const adminToken = getAccessToken(adminId, Role.ADMIN);
+      const res = await request(app)
+        .get('/api/v1/complaints?search=water%20leak')
+        .set('Authorization', `Bearer ${adminToken}`);
+
+      expect(res.status).toBe(200);
+      expect(mockService.listAllComplaints).toHaveBeenCalledWith(
+        expect.objectContaining({ search: 'water leak' })
+      );
+    });
+
+    it('17. should reject limit exceeding maximum (100) with 400 VALIDATION_ERROR', async () => {
+      const adminToken = getAccessToken(adminId, Role.ADMIN);
+      const res = await request(app)
+        .get('/api/v1/complaints?limit=101')
+        .set('Authorization', `Bearer ${adminToken}`);
+
+      expect(res.status).toBe(400);
+      expect(res.body.success).toBe(false);
+      expect(res.body.error.code).toBe('VALIDATION_ERROR');
+    });
+
+    it('18. should support advanced filtering on GET /citizen/me while preserving ownership', async () => {
+      const mockService = {
+        listCitizenComplaints: vi.fn().mockResolvedValue({
+          complaints: [],
+          total: 0,
+          page: 1,
+          limit: 10,
+        }),
+      };
+      ComplaintController.setService(mockService as any);
+
+      const citizenToken = getAccessToken(citizenId, Role.CITIZEN);
+      const res = await request(app)
+        .get('/api/v1/complaints/citizen/me?category=GARBAGE&severity=LOW&search=overflow')
+        .set('Authorization', `Bearer ${citizenToken}`);
+
+      expect(res.status).toBe(200);
+      expect(mockService.listCitizenComplaints).toHaveBeenCalledWith(
+        citizenId,
+        expect.objectContaining({
+          category: ComplaintCategory.GARBAGE,
+          severity: SeverityLevel.LOW,
+          search: 'overflow',
+        })
+      );
+    });
+
+    it('19. should support advanced filtering on GET /department/:departmentId while preserving department isolation', async () => {
+      const mockService = {
+        listDepartmentComplaints: vi.fn().mockResolvedValue({
+          complaints: [],
+          total: 0,
+          page: 1,
+          limit: 10,
+        }),
+      };
+      ComplaintController.setService(mockService as any);
+
+      const authDeptToken = getAccessToken('usr-dept-head', Role.AUTHORITY, deptId);
+      const res = await request(app)
+        .get(`/api/v1/complaints/department/${deptId}?category=DRAINAGE&status=ASSIGNED&search=clogged`)
+        .set('Authorization', `Bearer ${authDeptToken}`);
+
+      expect(res.status).toBe(200);
+      expect(mockService.listDepartmentComplaints).toHaveBeenCalledWith(
+        deptId,
+        expect.objectContaining({
+          category: ComplaintCategory.DRAINAGE,
+          status: ComplaintStatus.ASSIGNED,
+          search: 'clogged',
+        })
+      );
+    });
+
+    it('20. should reject impossible calendar date with 400 VALIDATION_ERROR on GET /api/v1/complaints', async () => {
+      const adminToken = getAccessToken('usr-admin-m4c', Role.ADMIN);
+      const res = await request(app)
+        .get('/api/v1/complaints?to=2026-02-31')
+        .set('Authorization', `Bearer ${adminToken}`);
+
+      expect(res.status).toBe(400);
+      expect(res.body.success).toBe(false);
+      expect(res.body.error.code).toBe('VALIDATION_ERROR');
+    });
+
+    it('21. should reject reversed date range with 400 VALIDATION_ERROR on GET /api/v1/complaints', async () => {
+      const adminToken = getAccessToken('usr-admin-m4c', Role.ADMIN);
+      const res = await request(app)
+        .get('/api/v1/complaints?from=2026-02-01&to=2026-01-31')
+        .set('Authorization', `Bearer ${adminToken}`);
+
+      expect(res.status).toBe(400);
+      expect(res.body.success).toBe(false);
+      expect(res.body.error.code).toBe('VALIDATION_ERROR');
+    });
+
+    it('22. should accept single-day date-only filter from=2026-01-31&to=2026-01-31 with 200 OK', async () => {
+      const mockService = {
+        listAllComplaints: vi.fn().mockResolvedValue({
+          complaints: [],
+          total: 0,
+          page: 1,
+          limit: 10,
+        }),
+      };
+      ComplaintController.setService(mockService as any);
+
+      const adminToken = getAccessToken('usr-admin-m4c', Role.ADMIN);
+      const res = await request(app)
+        .get('/api/v1/complaints?from=2026-01-31&to=2026-01-31')
+        .set('Authorization', `Bearer ${adminToken}`);
+
+      expect(res.status).toBe(200);
+      expect(res.body.success).toBe(true);
+      expect(mockService.listAllComplaints).toHaveBeenCalledWith(
+        expect.objectContaining({
+          from: '2026-01-31',
+          to: '2026-01-31',
+        })
+      );
+    });
+
+    it('23. should accept full ISO timestamp with timezone offset with 200 OK', async () => {
+      const mockService = {
+        listAllComplaints: vi.fn().mockResolvedValue({
+          complaints: [],
+          total: 0,
+          page: 1,
+          limit: 10,
+        }),
+      };
+      ComplaintController.setService(mockService as any);
+
+      const adminToken = getAccessToken('usr-admin-m4c', Role.ADMIN);
+      const res = await request(app)
+        .get('/api/v1/complaints?to=2026-01-31T23:59:59.999%2B05:30')
+        .set('Authorization', `Bearer ${adminToken}`);
+
+      expect(res.status).toBe(200);
+      expect(res.body.success).toBe(true);
+      expect(mockService.listAllComplaints).toHaveBeenCalledWith(
+        expect.objectContaining({
+          to: '2026-01-31T23:59:59.999+05:30',
+        })
+      );
     });
   });
 });

@@ -2,17 +2,21 @@ import { Router } from 'express';
 import { ComplaintController } from '../controllers/complaint.controller.js';
 import { authenticate, authorize, requireActiveUser } from '../middlewares/auth.middleware.js';
 import { complaintSubmissionLimiter } from '../middlewares/complaint-rate-limit.middleware.js';
-import { uploadComplaintImages } from '../middlewares/upload.middleware.js';
+import { trackingRateLimiter } from '../middlewares/rate-limit.middleware.js';
+import { uploadComplaintImages, uploadResolutionProof } from '../middlewares/upload.middleware.js';
 import { validate } from '../middlewares/validate.middleware.js';
 import {
   submitComplaintSchema,
   getComplaintByIdSchema,
   getComplaintByTrackingSchema,
+  listAllComplaintsSchema,
   listCitizenComplaintsSchema,
   listDepartmentComplaintsSchema,
   updateComplaintStatusSchema,
   assignComplaintSchema,
   markDuplicateSchema,
+  uploadResolutionProofSchema,
+  upvoteComplaintSchema,
 } from '../validators/complaint.validator.js';
 import { Role } from '../constants/roles.js';
 
@@ -31,6 +35,20 @@ router.post(
   uploadComplaintImages,
   validate(submitComplaintSchema),
   ComplaintController.submitComplaint
+);
+
+/**
+ * 2. GET /api/v1/complaints
+ * Global complaint overview across all departments with advanced filters.
+ * Restricted strictly to system administrators.
+ */
+router.get(
+  '/',
+  authenticate,
+  requireActiveUser,
+  authorize([Role.ADMIN]),
+  validate(listAllComplaintsSchema),
+  ComplaintController.listAllComplaints
 );
 
 /**
@@ -56,6 +74,7 @@ router.get(
   '/tracking/:trackingNumber',
   authenticate,
   requireActiveUser,
+  trackingRateLimiter,
   validate(getComplaintByTrackingSchema),
   ComplaintController.getComplaintByTrackingNumber
 );
@@ -127,6 +146,35 @@ router.post(
   authorize([Role.AUTHORITY, Role.ADMIN]),
   validate(markDuplicateSchema),
   ComplaintController.markAsDuplicate
+);
+
+/**
+ * 9. POST /api/v1/complaints/:id/proof
+ * Uploads resolution proof photograph.
+ * Restricted to assigned active workers.
+ */
+router.post(
+  '/:id/proof',
+  authenticate,
+  requireActiveUser,
+  authorize([Role.WORKER]),
+  validate(uploadResolutionProofSchema),
+  uploadResolutionProof,
+  ComplaintController.uploadResolutionProof
+);
+
+/**
+ * 10. POST /api/v1/complaints/:id/upvote
+ * Records a citizen upvote on a complaint.
+ * Restricted strictly to active authenticated citizens.
+ */
+router.post(
+  '/:id/upvote',
+  authenticate,
+  requireActiveUser,
+  authorize([Role.CITIZEN]),
+  validate(upvoteComplaintSchema),
+  ComplaintController.upvoteComplaint
 );
 
 export const complaintRoutes = router;

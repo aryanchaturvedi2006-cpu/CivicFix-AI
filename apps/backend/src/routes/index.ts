@@ -1,6 +1,9 @@
 import { Router, Request, Response } from 'express';
 import { authRoutes } from './auth.routes.js';
 import { complaintRoutes } from './complaint.routes.js';
+import { departmentRoutes } from './department.routes.js';
+import { workerRoutes } from './worker.routes.js';
+import { notificationRoutes } from './notification.routes.js';
 import { sendSuccess } from '../utils/response.util.js';
 
 const router = Router();
@@ -17,5 +20,8 @@ router.get('/health', (_req: Request, res: Response) => {
 // Mount modules
 router.use('/auth', authRoutes);
 router.use('/complaints', complaintRoutes);
+router.use('/departments', departmentRoutes);
+router.use('/worker', workerRoutes);
+router.use('/notifications', notificationRoutes);
 
 export const apiRouter = router;

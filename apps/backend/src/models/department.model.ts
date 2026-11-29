@@ -11,6 +11,7 @@ export interface IDepartment {
   name: string;
   code: string;
   description?: string | null;
+  isActive?: boolean;
   slaPolicies: ISLAPolicy[];
   createdAt: Date;
   updatedAt: Date;
@@ -66,6 +67,11 @@ const DepartmentSchema = new Schema<IDepartment>(
       type: String,
       trim: true,
       default: null,
+    },
+    isActive: {
+      type: Boolean,
+      default: true,
+      index: true,
     },
     slaPolicies: {
       type: [SLAPolicySubSchema],
