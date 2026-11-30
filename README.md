@@ -88,3 +88,16 @@ npm run dev
 ```
 
 The API will be available at `http://localhost:5000/api/v1`.
+
+## AI Microservice & Docker Infrastructure
+
+```bash
+# Start MongoDB replica set rs0 and AI classification service
+docker compose -f infrastructure/docker-compose.yml up -d
+```
+
+Services:
+- Backend API: `http://localhost:5000/api/v1`
+- AI Microservice (FastAPI): `http://localhost:8000` (Healthcheck: `http://localhost:8000/health`)
+- MongoDB (Replica Set `rs0`): `localhost:27017`
+

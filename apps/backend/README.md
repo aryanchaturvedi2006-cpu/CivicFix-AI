@@ -213,3 +213,14 @@ In development environments, default accounts are provisioned for testing:
 | `citizen@example.com` | `CITIZEN` | — | Sample citizen account for testing complaint intake and status tracking. |
 
 *Note: In development, passwords are set via `SEED_DEFAULT_PASSWORD` or individual variables in `.env`. Actual credentials must never be committed to source control.*
+
+---
+
+## AI Service Integration
+
+The backend connects to the Python FastAPI microservice (`apps/ai-service`) for complaint classification and duplicate assistance:
+
+- `GET /api/v1/ai/health`: Checks FastAPI connectivity and model service availability.
+- The AI client is configured via `AI_SERVICE_URL` (default: `http://localhost:8000`) and `AI_SERVICE_TIMEOUT_MS` (default: `3000`).
+- AI communication is fault-tolerant: failure or latency in the AI microservice is handled gracefully and does not prevent complaint ingestion or citizen tracking.
+

@@ -5,6 +5,7 @@ import { departmentRoutes } from './department.routes.js';
 import { workerRoutes } from './worker.routes.js';
 import { notificationRoutes } from './notification.routes.js';
 import { analyticsRoutes } from './analytics.routes.js';
+import { AIClient } from '../services/ai-client.service.js';
 import { sendSuccess } from '../utils/response.util.js';
 
 const router = Router();
@@ -15,6 +16,13 @@ router.get('/health', (_req: Request, res: Response) => {
     status: 'healthy',
     timestamp: new Date().toISOString(),
     uptimeSeconds: Math.floor(process.uptime()),
+  });
+});
+
+// AI Health check endpoint
+router.get('/ai/health', async (_req: Request, res: Response) => {
+  sendSuccess(res, {
+    aiServiceAvailable: await AIClient.health(),
   });
 });
 
