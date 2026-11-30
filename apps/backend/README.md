@@ -44,7 +44,7 @@ apps/backend/
 │   ├── validators/                    # Zod validation schemas
 │   ├── app.ts                         # Express application factory
 │   └── server.ts                      # Server lifecycle and graceful shutdown
-├── tests/                             # Unit & integration test suites (457 tests across 23 test files)
+├── tests/                             # Unit & integration test suites (397 unit tests in 27 files, 98 MongoDB integration tests in 9 files)
 │   ├── unit/                          # Unit tests (Services, Validators, Rate limiters, Models, Seeder, Utilities)
 │   └── integration/                   # Integration tests (Auth HTTP, Complaint HTTP, Department HTTP, Live MongoDB rs0)
 ├── tsconfig.json
@@ -74,16 +74,28 @@ MONGODB_URI=mongodb://localhost:27017/civicfix_db?replicaSet=rs0&directConnectio
 npm install
 ```
 
-### 4. Start MongoDB Replica Set
-Start the MongoDB container using Docker Compose:
+### 4. Start Stack via Docker Compose
+Start the application stack using Docker Compose:
 ```bash
-docker compose -f ../../infrastructure/docker-compose.yml up -d
+docker compose -f infrastructure/docker-compose.yml up -d
 ```
 
 Verify that the replica set is operational:
 ```bash
 docker exec civicfix-mongodb mongosh --port 27017 --quiet --eval "rs.status().ok"
 ```
+
+#### Docker Host Port Mappings
+* **Frontend Web**: `http://localhost:3001`
+* **AI Microservice**: `http://localhost:8001`
+* **Backend API**: `http://localhost:5000`
+* **MongoDB**: `localhost:27017`
+
+#### Internal Docker Service Communication
+Internal service communication uses Docker internal DNS and remains isolated from host port mappings:
+* Backend to AI service: `http://ai-service:8000`
+* Frontend Nginx to Backend API: `http://backend:5000`
+* Backend to MongoDB: `mongodb://mongodb:27017`
 
 ### 5. Seed Database
 Run the native Mongoose database seeder:
@@ -166,12 +178,16 @@ The backend provides high-performance administrative and departmental analytics 
 
 ## Testing Guide
 
-The test suite consists of 654 tests across 40 test files (including 90 live MongoDB replica set tests across 7 suites):
+The backend test suite is verified as of Milestone M5.9:
+* **Unit Tests**: 397 passed across 27 files.
+* **MongoDB Integration Tests**: 98 passed across 9 files (executed against live replica set `rs0`).
+* **TypeScript Typecheck**: 0 errors (`npm run lint`).
+* **Production Build**: Successful compilation into `dist/` (`npm run build`).
 
 ### Automated Test Categories
-1. **Unit Tests (`tests/unit/`)**: Fast, isolated tests covering business logic, validators, rate limiters, storage abstractions, password hashing, SLA calculation, notification service error isolation, and analytics boundary/percentage calculations.
+1. **Unit Tests (`tests/unit/`)**: Fast, isolated tests covering business logic, validators, rate limiters, storage abstractions, password hashing, SLA calculation, notification service error isolation, and analytics boundary/percentage calculations (397 tests across 27 files).
 2. **HTTP Integration Tests (`tests/integration/`)**: End-to-end route tests verifying controllers, validation middlewares, authentication guards, role/department authorization, and response envelopes.
-3. **Live MongoDB Integration Tests (`tests/integration/*.mongo.test.ts`)**: Real integration tests executed against MongoDB replica set `rs0` on an isolated test database:
+3. **Live MongoDB Integration Tests (`tests/integration/*.mongo.test.ts`)**: Real integration tests executed against MongoDB replica set `rs0` on an isolated test database (98 tests across 9 files):
    * Multi-document ACID transactions with automatic rollback on error.
    * Concurrent token rotation race conditions and token replay detection.
    * Native MongoDB 11000 duplicate key constraint enforcement.
@@ -180,22 +196,20 @@ The test suite consists of 654 tests across 40 test files (including 90 live Mon
    * SLA deadline calculation, breach detection, and automatic escalation events.
    * Notification persistence and partial unique index idempotency (`userId_1_idempotencyKey_1`).
    * Database-side MongoDB aggregations for analytics overview, categories, departments, SLA compliance, escalations, and resolution trends.
+   * AI classification persistence, non-fatal fallbacks, and advisory similarity candidate discovery.
 
 ### Running Tests
 ```bash
-# Run all tests (654 tests across 40 files)
-npm test
+# Run unit tests only (397 tests across 27 files)
+npm test -- tests/unit/
 
-# Run unit tests only
-npx vitest run tests/unit/
+# Run live MongoDB replica set integration tests (98 tests across 9 files)
+npm test -- --fileParallelism=false mongo.test.ts
 
-# Run live MongoDB replica set integration tests (90 tests across 7 suites)
-npx vitest run tests/integration/*.mongo.test.ts
-
-# Run typecheck and linting
+# Run typecheck and linting (0 errors)
 npm run lint
 
-# Run production build check
+# Run production build check (0 errors)
 npm run build
 ```
 
@@ -218,9 +232,23 @@ In development environments, default accounts are provisioned for testing:
 
 ## AI Service Integration
 
-The backend connects to the Python FastAPI microservice (`apps/ai-service`) for complaint classification and duplicate assistance:
+The backend connects to the Python FastAPI microservice (`apps/ai-service`) for complaint classification and advisory similarity:
 
-- `GET /api/v1/ai/health`: Checks FastAPI connectivity and model service availability.
-- The AI client is configured via `AI_SERVICE_URL` (default: `http://localhost:8000`) and `AI_SERVICE_TIMEOUT_MS` (default: `3000`).
-- AI communication is fault-tolerant: failure or latency in the AI microservice is handled gracefully and does not prevent complaint ingestion or citizen tracking.
+* **Configuration**:
+  * `AI_SERVICE_URL`: Configured via environment variable (`http://localhost:8000` for standalone development, `http://ai-service:8000` via Docker internal DNS; host-mapped port in Docker Compose is `http://localhost:8001`).
+  * `AI_SERVICE_TIMEOUT_MS`: Request timeout (default: `3000ms`).
+* **Endpoints**:
+  * `GET /health`: Healthcheck endpoint reporting service status and model availability.
+  * `POST /predict`: AI classification predicting suggested category, severity, keywords, and department code.
+  * `POST /api/v1/similarity`: Batch similarity comparison evaluating text similarity between an anchor complaint and nearby candidate complaints.
+* **Similarity Engine & Operational Status**:
+  * The `POST /api/v1/similarity` endpoint is operational using engine `lexical-fallback-v1`.
+  * Lexical similarity (token overlap / Jaccard indexing) is active.
+  * `semanticScore` remains `null` because MiniLM ONNX model weights and tokenizer are not currently present in the repository. Full semantic embedding inference is not operational.
+* **Fault Tolerance & Authoritative Rules**:
+  * **Authoritative Citizen Data**: Citizen-submitted `category` and `severity` are authoritative and are never mutated by AI confidence scores.
+  * **Advisory Suggestions**: AI predictions are stored separately in `suggestedCategory`, `suggestedSeverity`, and the `ai` subdocument.
+  * **Advisory Similarity Persistence**: Batch similarity results are persisted in `candidateSimilarities` for review. Advisory similarity never automatically mutates authoritative duplicate state.
+  * **Geospatial Duplicate Independence**: Authoritative duplicate detection remains strictly geospatial (100m radius, 7-day window, exact category, non-rejected status) and is decoupled from text similarity.
+  * **Non-Blocking Resilience**: Failure, timeout, or invalid responses from the AI microservice are handled non-fatally; complaints transition to `SUBMITTED` with error metadata recorded in `ai.error`.
 
