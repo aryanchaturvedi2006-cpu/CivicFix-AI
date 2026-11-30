@@ -1,4 +1,4 @@
-import { Router, Request, Response } from 'express';
+import { Router, Request, Response, NextFunction } from 'express';
 import { authRoutes } from './auth.routes.js';
 import { complaintRoutes } from './complaint.routes.js';
 import { departmentRoutes } from './department.routes.js';
@@ -24,6 +24,23 @@ router.get('/ai/health', async (_req: Request, res: Response) => {
   sendSuccess(res, {
     aiServiceAvailable: await AIClient.health(),
   });
+});
+
+router.post('/ai/predict', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const latitude = Number(req.body.latitude);
+    const longitude = Number(req.body.longitude);
+    const prediction = await AIClient.classify({
+      title: req.body.title,
+      description: req.body.description,
+      latitude,
+      longitude,
+      imageUrl: req.body.imageUrl,
+    });
+    sendSuccess(res, prediction);
+  } catch (error) {
+    next(error);
+  }
 });
 
 // Mount modules

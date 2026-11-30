@@ -111,6 +111,7 @@ export interface ComplaintSubmissionResult {
     upvoteCount: number;
   } | null;
   upvoteCount?: number;
+  priorityScore?: number;
   slaDeadline?: Date | null;
   slaBreached?: boolean;
   isEscalated?: boolean;
@@ -167,6 +168,7 @@ export interface WorkerTaskResult {
   address: string | null;
   wardNumber: string | null;
   upvoteCount?: number;
+  priorityScore?: number;
   slaDeadline: Date | null;
   slaBreached: boolean;
   isEscalated: boolean;
@@ -217,6 +219,42 @@ const MAX_TRACKING_ATTEMPTS = 3;
  */
 export class ComplaintService {
   private readonly storage: IStorageProvider;
+
+  /**
+   * Calculates a bounded 0-100 priority score.
+   * Severity is the strongest signal, followed by upvotes, complaint age,
+   * and a category-specific municipal response weight.
+   */
+  public static calculatePriorityScore(
+    category: ComplaintCategory,
+    severity: SeverityLevel,
+    upvotes: number,
+    createdAt: Date | string
+  ): number {
+    const severityWeight: Record<SeverityLevel, number> = {
+      [SeverityLevel.LOW]: 10,
+      [SeverityLevel.MEDIUM]: 20,
+      [SeverityLevel.HIGH]: 35,
+      [SeverityLevel.CRITICAL]: 50,
+    };
+    const categoryWeight: Record<ComplaintCategory, number> = {
+      [ComplaintCategory.WATER_LEAKAGE]: 25,
+      [ComplaintCategory.DRAINAGE]: 25,
+      [ComplaintCategory.ROAD_DAMAGE]: 20,
+      [ComplaintCategory.STREETLIGHT]: 15,
+      [ComplaintCategory.GARBAGE]: 15,
+      [ComplaintCategory.OTHER]: 10,
+    };
+
+    const ageMs = Math.max(0, Date.now() - new Date(createdAt).getTime());
+    const ageHours = ageMs / (60 * 60 * 1000);
+    const ageScore = Math.min(20, ageHours * 0.25);
+    const upvoteScore = Math.min(15, Math.max(0, upvotes) * 1.5);
+    return Math.min(
+      100,
+      Math.round(severityWeight[severity] + upvoteScore + ageScore + categoryWeight[category])
+    );
+  }
 
   /**
    * Initializes ComplaintService with an optional storage provider.
@@ -353,6 +391,14 @@ export class ComplaintService {
           }
         : null,
       upvoteCount: typeof doc.upvoteCount === 'number' ? doc.upvoteCount : 0,
+      priorityScore: typeof doc.priorityScore === 'number'
+        ? doc.priorityScore
+        : ComplaintService.calculatePriorityScore(
+            doc.category,
+            doc.severity,
+            typeof doc.upvoteCount === 'number' ? doc.upvoteCount : 0,
+            doc.createdAt
+          ),
       slaDeadline: doc.slaDeadline ? new Date(doc.slaDeadline) : null,
       slaBreached: doc.slaBreached ?? false,
       isEscalated: doc.isEscalated ?? false,
@@ -439,6 +485,9 @@ export class ComplaintService {
       address: doc.address ?? null,
       wardNumber: doc.wardNumber ?? null,
       upvoteCount: typeof doc.upvoteCount === 'number' ? doc.upvoteCount : 0,
+      priorityScore: typeof doc.priorityScore === 'number'
+        ? doc.priorityScore
+        : ComplaintService.calculatePriorityScore(doc.category, doc.severity, doc.upvoteCount ?? 0, doc.createdAt),
       slaDeadline: doc.slaDeadline ? new Date(doc.slaDeadline) : null,
       slaBreached: doc.slaBreached ?? false,
       isEscalated: doc.isEscalated ?? false,
@@ -549,6 +598,8 @@ export class ComplaintService {
           category: input.category,
           latitude: input.latitude,
           longitude: input.longitude,
+          title: input.title,
+          description: input.description,
         },
         radius,
         DEFAULT_DUPLICATE_TIME_WINDOW_DAYS
@@ -577,6 +628,12 @@ export class ComplaintService {
           description: input.description.trim(),
           category: input.category,
           severity: SeverityLevel.MEDIUM,
+          priorityScore: ComplaintService.calculatePriorityScore(
+            input.category,
+            SeverityLevel.MEDIUM,
+            0,
+            new Date()
+          ),
           status: ComplaintStatus.SUBMITTED,
           latitude: input.latitude,
           longitude: input.longitude,
@@ -621,6 +678,8 @@ export class ComplaintService {
               category: input.category,
               latitude: input.latitude,
               longitude: input.longitude,
+              title: input.title,
+              description: input.description,
             },
             radius,
             DEFAULT_DUPLICATE_TIME_WINDOW_DAYS,
@@ -652,7 +711,7 @@ export class ComplaintService {
                   },
                 ]);
                 await ComplaintModel.findByIdAndUpdate(rootPrimary._id, {
-                  $inc: { upvoteCount: 1 },
+                  $inc: { upvoteCount: 1, priorityScore: 1.5 },
                 });
               } catch {
                 // Ignore collision if already upvoted
@@ -699,7 +758,7 @@ export class ComplaintService {
               },
             ]);
             await ComplaintModel.findByIdAndUpdate(duplicatePrimary._id, {
-              $inc: { upvoteCount: 1 },
+              $inc: { upvoteCount: 1, priorityScore: 1.5 },
             });
           } catch {
             // Already upvoted primary issue by this citizen; ignore collision
@@ -778,6 +837,15 @@ export class ComplaintService {
                 ? (aiResponse.severity as SeverityLevel)
                 : null;
 
+              // Apply confident AI suggestions automatically. Low-confidence
+              // suggestions remain reviewable for manual citizen/operator selection.
+              if (aiResponse.confidence >= 0.65 && complaint.suggestedCategory) {
+                complaint.category = complaint.suggestedCategory;
+              }
+              if (aiResponse.confidence >= 0.65 && complaint.suggestedSeverity) {
+                complaint.severity = complaint.suggestedSeverity;
+              }
+
               complaint.ai = {
                 confidence:
                   typeof aiResponse.confidence === 'number'
@@ -802,6 +870,12 @@ export class ComplaintService {
               };
 
               complaint.status = ComplaintStatus.AI_PROCESSED;
+              complaint.priorityScore = ComplaintService.calculatePriorityScore(
+                complaint.category,
+                complaint.suggestedSeverity ?? complaint.severity,
+                complaint.upvoteCount ?? 0,
+                complaint.createdAt
+              );
               complaint.statusHistory.push({
                 fromStatus: ComplaintStatus.SUBMITTED,
                 toStatus: ComplaintStatus.AI_PROCESSED,
@@ -1868,7 +1942,7 @@ export class ComplaintService {
         );
         await ComplaintModel.findByIdAndUpdate(
           primary._id,
-          { $inc: { upvoteCount: 1 } },
+          { $inc: { upvoteCount: 1, priorityScore: 1.5 } },
           sessionOpt
         );
       } catch {
@@ -1946,6 +2020,8 @@ export class ComplaintService {
       category: ComplaintCategory;
       latitude: number;
       longitude: number;
+      title?: string;
+      description?: string;
     },
     radiusMeters = DEFAULT_DUPLICATE_RADIUS_METRES,
     windowDays = DEFAULT_DUPLICATE_TIME_WINDOW_DAYS,
@@ -1997,6 +2073,28 @@ export class ComplaintService {
       );
 
       if (distance <= radiusMeters) {
+        let textSimilarity = 0;
+        if (input.title || input.description) {
+          const normalize = (value: string) =>
+            value.toLowerCase().replace(/[^a-z0-9\u0900-\u097f\s]/g, ' ').replace(/\s+/g, ' ').trim();
+          const incoming = normalize(`${input.title ?? ''} ${input.description ?? ''}`);
+          const existing = normalize(`${candidate.title ?? ''} ${candidate.description ?? ''}`);
+          const incomingTokens = new Set(incoming.split(' ').filter(Boolean));
+          const existingTokens = new Set(existing.split(' ').filter(Boolean));
+          if (incomingTokens.size && existingTokens.size) {
+            const intersection = [...incomingTokens].filter((token) => existingTokens.has(token)).length;
+            textSimilarity = intersection / new Set([...incomingTokens, ...existingTokens]).size;
+          }
+        }
+
+        // Exact or highly similar text strengthens a geospatial match. If text
+        // is unavailable (for legacy callers), preserve the location-only fallback.
+        if (input.title || input.description) {
+          if (textSimilarity < 0.18) {
+            continue;
+          }
+        }
+
         // If candidate is already a duplicate, resolve its root primary complaint (no duplicate chaining)
         if (candidate.isDuplicate && candidate.primaryComplaintId) {
           const rootPrimary = await ComplaintModel.findById(candidate.primaryComplaintId);
@@ -2078,7 +2176,7 @@ export class ComplaintService {
 
           const updated = await ComplaintModel.findByIdAndUpdate(
             complaintObjId,
-            { $inc: { upvoteCount: 1 } },
+            { $inc: { upvoteCount: 1, priorityScore: 1.5 } },
             { returnDocument: 'after', session }
           );
 
@@ -2126,7 +2224,7 @@ export class ComplaintService {
     try {
       updated = await ComplaintModel.findByIdAndUpdate(
         complaintObjId,
-        { $inc: { upvoteCount: 1 } },
+        { $inc: { upvoteCount: 1, priorityScore: 1.5 } },
         { returnDocument: 'after' }
       );
     } catch (updateErr) {

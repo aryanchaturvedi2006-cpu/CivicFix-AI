@@ -81,6 +81,7 @@ export interface IComplaint {
 
   // Citizen Upvotes
   upvoteCount: number;
+  priorityScore: number;
 
   // SLA and Escalation
   slaDeadline?: Date | null;
@@ -424,6 +425,12 @@ const ComplaintSchema = new Schema<IComplaint>(
       type: Number,
       default: 0,
       min: [0, 'Upvote count cannot be negative'],
+      index: true,
+    },
+    priorityScore: {
+      type: Number,
+      default: 0,
+      min: [0, 'Priority score cannot be negative'],
       index: true,
     },
 

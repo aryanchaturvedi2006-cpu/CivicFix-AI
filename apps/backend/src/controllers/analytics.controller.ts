@@ -156,4 +156,19 @@ export class AnalyticsController {
       next(error);
     }
   }
+
+  public static async getHeatmap(
+    req: Request,
+    res: Response,
+    next: NextFunction
+  ): Promise<void> {
+    try {
+      const filter = AnalyticsController.resolveAuthorizedFilter(req);
+      const service = getAnalyticsService();
+      const data = await service.getHeatmap(filter);
+      sendSuccess(res, data);
+    } catch (error) {
+      next(error);
+    }
+  }
 }

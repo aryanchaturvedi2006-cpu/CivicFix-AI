@@ -25,7 +25,7 @@ export class AIClient {
     const timeout = setTimeout(() => controller.abort(), env.AI_SERVICE_TIMEOUT_MS);
 
     try {
-      const response = await fetch(`${env.AI_SERVICE_URL}/api/v1/classify`, {
+      const response = await fetch(`${env.AI_SERVICE_URL}/predict`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(request),

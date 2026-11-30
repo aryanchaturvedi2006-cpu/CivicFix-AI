@@ -71,6 +71,16 @@ export interface ResolutionTimeAnalyticsResult {
   trends: ResolutionTrendItem[];
 }
 
+export interface HeatmapAnalyticsItem {
+  latitude: number;
+  longitude: number;
+  wardNumber: string | null;
+  count: number;
+  unresolvedCount: number;
+  avgPriorityScore: number;
+  categories: string[];
+}
+
 export class AnalyticsService {
   /**
    * Constructs the early $match stage for complaint aggregation pipelines.
@@ -897,5 +907,50 @@ export class AnalyticsService {
       totalResolved: summary.totalResolved || 0,
       trends,
     };
+  }
+
+  /**
+   * Ward and geospatial heatmap analytics.
+   * Coordinates are rounded to ~100m grid cells for useful density and privacy.
+   */
+  public async getHeatmap(filter: AnalyticsFilterQuery): Promise<HeatmapAnalyticsItem[]> {
+    const match = this.buildMatchQuery(filter);
+    const pipeline = [
+      { $match: match },
+      {
+        $group: {
+          _id: {
+            latitude: { $round: ['$latitude', 3] },
+            longitude: { $round: ['$longitude', 3] },
+            wardNumber: { $ifNull: ['$wardNumber', null] },
+          },
+          count: { $sum: 1 },
+          unresolvedCount: {
+            $sum: {
+              $cond: [
+                { $in: ['$status', [ComplaintStatus.RESOLVED, ComplaintStatus.VERIFIED, ComplaintStatus.REJECTED]] },
+                0,
+                1,
+              ],
+            },
+          },
+          avgPriorityScore: { $avg: { $ifNull: ['$priorityScore', 0] } },
+          categories: { $addToSet: '$category' },
+        },
+      },
+      { $sort: { count: -1 as const } },
+      { $limit: 500 },
+    ];
+
+    const rows = await ComplaintModel.aggregate(pipeline).exec();
+    return rows.map((row) => ({
+      latitude: row._id.latitude,
+      longitude: row._id.longitude,
+      wardNumber: row._id.wardNumber ?? null,
+      count: row.count,
+      unresolvedCount: row.unresolvedCount,
+      avgPriorityScore: Math.round((row.avgPriorityScore || 0) * 100) / 100,
+      categories: row.categories || [],
+    }));
   }
 }

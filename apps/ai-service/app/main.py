@@ -1,7 +1,7 @@
 from fastapi import FastAPI
 from pydantic import BaseModel, Field
 
-from app.classifier import ClassificationResult, classify_complaint
+from app.classifier import ClassificationResult, classify_complaint, model_report, text_similarity
 
 
 app = FastAPI(
@@ -37,3 +37,17 @@ async def classify(request: ClassificationRequest):
         description=request.description,
         image_url=request.image_url,
     )
+
+
+@app.post("/predict", response_model=ClassificationResult)
+async def predict(request: ClassificationRequest):
+    return classify_complaint(
+        title=request.title,
+        description=request.description,
+        image_url=request.image_url,
+    )
+
+
+@app.get("/model/report")
+async def report():
+    return model_report()

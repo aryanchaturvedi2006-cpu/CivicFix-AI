@@ -70,4 +70,10 @@ router.get(
   AnalyticsController.getResolutionTrends
 );
 
+router.get(
+  '/heatmap',
+  validate({ query: analyticsFilterQuerySchema }),
+  AnalyticsController.getHeatmap
+);
+
 export const analyticsRoutes = router;
