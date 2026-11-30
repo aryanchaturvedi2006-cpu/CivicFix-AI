@@ -4,6 +4,7 @@ import { complaintRoutes } from './complaint.routes.js';
 import { departmentRoutes } from './department.routes.js';
 import { workerRoutes } from './worker.routes.js';
 import { notificationRoutes } from './notification.routes.js';
+import { analyticsRoutes } from './analytics.routes.js';
 import { sendSuccess } from '../utils/response.util.js';
 
 const router = Router();
@@ -23,5 +24,6 @@ router.use('/complaints', complaintRoutes);
 router.use('/departments', departmentRoutes);
 router.use('/worker', workerRoutes);
 router.use('/notifications', notificationRoutes);
+router.use('/analytics', analyticsRoutes);
 
 export const apiRouter = router;

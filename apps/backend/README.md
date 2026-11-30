@@ -148,13 +148,29 @@ The backend provides persistent, real-time in-app notifications with database-le
 
 ---
 
+## Analytics & Reporting APIs (M5.5)
+
+The backend provides high-performance administrative and departmental analytics powered entirely by database-side MongoDB aggregation pipelines:
+
+| Method | Endpoint | Access | Description |
+|:---|:---|:---|:---|
+| `GET` | `/api/v1/analytics/overview` | Admin / Authority | Lifecycle statistics (pending, in-progress, resolved, overdue), unique vs duplicate counts, and resolution rate. |
+| `GET` | `/api/v1/analytics/categories` | Admin / Authority | Complaint metrics grouped by category, sorted descending by volume. |
+| `GET` | `/api/v1/analytics/departments` | Admin / Authority | Department metrics including total assigned, resolution rate, and average resolution time in hours. |
+| `GET` | `/api/v1/analytics/sla` | Admin / Authority | SLA compliance rate, compliant vs breached counts, currently overdue complaints, and escalations by level (L1/L2/L3). |
+| `GET` | `/api/v1/analytics/resolution-trends` | Admin / Authority | Overall resolution duration summary (avg/min/max) and daily resolution trend counts and durations. |
+
+*Query Parameters Supported:* `from` (ISO date), `to` (inclusive ISO date), `departmentId` (Admin-only filter, auto-scoped for Authority), `category` (ComplaintCategory), `status` (ComplaintStatus), `includeDuplicates` (boolean, default true).
+
+---
+
 ## Testing Guide
 
-The test suite consists of 603 tests across 36 test files (including 81 live MongoDB replica set tests):
+The test suite consists of 654 tests across 40 test files (including 90 live MongoDB replica set tests across 7 suites):
 
 ### Automated Test Categories
-1. **Unit Tests (`tests/unit/`)**: Fast, isolated tests covering business logic, validators, rate limiters, storage abstractions, password hashing, SLA calculation, and notification service error isolation.
-2. **HTTP Integration Tests (`tests/integration/`)**: End-to-end route tests verifying controllers, validation middlewares, authentication guards, ownership checks, and response envelopes.
+1. **Unit Tests (`tests/unit/`)**: Fast, isolated tests covering business logic, validators, rate limiters, storage abstractions, password hashing, SLA calculation, notification service error isolation, and analytics boundary/percentage calculations.
+2. **HTTP Integration Tests (`tests/integration/`)**: End-to-end route tests verifying controllers, validation middlewares, authentication guards, role/department authorization, and response envelopes.
 3. **Live MongoDB Integration Tests (`tests/integration/*.mongo.test.ts`)**: Real integration tests executed against MongoDB replica set `rs0` on an isolated test database:
    * Multi-document ACID transactions with automatic rollback on error.
    * Concurrent token rotation race conditions and token replay detection.
@@ -163,16 +179,17 @@ The test suite consists of 603 tests across 36 test files (including 81 live Mon
    * Atomic citizen upvotes and duplicate prevention.
    * SLA deadline calculation, breach detection, and automatic escalation events.
    * Notification persistence and partial unique index idempotency (`userId_1_idempotencyKey_1`).
+   * Database-side MongoDB aggregations for analytics overview, categories, departments, SLA compliance, escalations, and resolution trends.
 
 ### Running Tests
 ```bash
-# Run all tests (603 tests across 36 files)
+# Run all tests (654 tests across 40 files)
 npm test
 
 # Run unit tests only
 npx vitest run tests/unit/
 
-# Run live MongoDB replica set integration tests
+# Run live MongoDB replica set integration tests (90 tests across 7 suites)
 npx vitest run tests/integration/*.mongo.test.ts
 
 # Run typecheck and linting

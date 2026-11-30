@@ -433,6 +433,8 @@ ComplaintSchema.pre('validate', function () {
 // Indexes for query optimization
 ComplaintSchema.index({ citizenId: 1, createdAt: -1 });
 ComplaintSchema.index({ status: 1, departmentId: 1 });
+ComplaintSchema.index({ departmentId: 1, createdAt: -1 });
+ComplaintSchema.index({ category: 1, createdAt: -1 });
 ComplaintSchema.index({ location: '2dsphere' });
 ComplaintSchema.index({ createdAt: -1 });
 
