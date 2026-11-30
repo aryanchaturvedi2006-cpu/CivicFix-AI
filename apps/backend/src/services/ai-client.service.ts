@@ -46,6 +46,13 @@ export class AIClient {
         throw error;
       }
 
+      if (
+        error instanceof Error &&
+        (error.name === 'AbortError' || error.name === 'TimeoutError' || error.message.toLowerCase().includes('aborted'))
+      ) {
+        throw new BadGatewayError(`AI service request timed out: ${error.message}`, 'AI_SERVICE_TIMEOUT');
+      }
+
       const reason = error instanceof Error ? error.message : 'Unknown AI service error';
       throw new BadGatewayError(`Unable to communicate with AI service: ${reason}`, 'AI_SERVICE_UNAVAILABLE');
     } finally {

@@ -18,9 +18,10 @@ import { generateTrackingNumber } from '../utils/tracking.util.js';
 import { parseDateBoundary } from '../utils/date.util.js';
 import { calculateHaversineDistance } from '../utils/geo.util.js';
 import { calculateSlaDeadline } from '../config/sla.config.js';
-import { AppError, NotFoundError, ValidationError, ConflictError, InternalServerError, ForbiddenError } from '../utils/errors.js';
+import { AppError, NotFoundError, ValidationError, ConflictError, InternalServerError, ForbiddenError, BadGatewayError } from '../utils/errors.js';
 import { logger } from '../utils/logger.util.js';
 import { ComplaintStateMachine, SYSTEM_ROLE } from './state-machine.service.js';
+import { AIClient } from './ai-client.service.js';
 
 export const DEFAULT_DUPLICATE_RADIUS_METRES = 100;
 export const DEFAULT_DUPLICATE_TIME_WINDOW_DAYS = 7;
@@ -62,6 +63,7 @@ export interface SubmitComplaintContext {
   userAgent?: string;
   autoDetectDuplicates?: boolean;
   duplicateRadiusMeters?: number;
+  skipAi?: boolean;
 }
 
 /**
@@ -91,7 +93,9 @@ export interface ComplaintSubmissionResult {
   title: string;
   description: string;
   category: ComplaintCategory;
+  suggestedCategory?: ComplaintCategory | null;
   severity: SeverityLevel;
+  suggestedSeverity?: SeverityLevel | null;
   status: ComplaintStatus;
   latitude: number;
   longitude: number;
@@ -111,6 +115,17 @@ export interface ComplaintSubmissionResult {
   slaBreached?: boolean;
   isEscalated?: boolean;
   escalationLevel?: EscalationLevel | null;
+  ai?: {
+    confidence: number;
+    departmentCode?: string | null;
+    keywords: string[];
+    duplicateScore: number;
+    modelVersion: string;
+    isProcessed: boolean;
+    attemptedAt: Date;
+    processedAt?: Date | null;
+    error?: string | null;
+  } | null;
   createdAt: Date;
   updatedAt: Date;
   media: StoredMediaResult[];
@@ -318,7 +333,9 @@ export class ComplaintService {
       title: doc.title,
       description: doc.description,
       category: doc.category,
+      suggestedCategory: doc.suggestedCategory ?? null,
       severity: doc.severity,
+      suggestedSeverity: doc.suggestedSeverity ?? null,
       status: doc.status,
       latitude: doc.latitude,
       longitude: doc.longitude,
@@ -340,6 +357,19 @@ export class ComplaintService {
       slaBreached: doc.slaBreached ?? false,
       isEscalated: doc.isEscalated ?? false,
       escalationLevel: doc.escalationLevel ?? null,
+      ai: doc.ai
+        ? {
+            confidence: typeof doc.ai.confidence === 'number' ? doc.ai.confidence : 0,
+            departmentCode: doc.ai.departmentCode ?? null,
+            keywords: Array.isArray(doc.ai.keywords) ? doc.ai.keywords : [],
+            duplicateScore: typeof doc.ai.duplicateScore === 'number' ? doc.ai.duplicateScore : 0,
+            modelVersion: doc.ai.modelVersion || 'rule-engine-v1',
+            isProcessed: Boolean(doc.ai.isProcessed),
+            attemptedAt: doc.ai.attemptedAt instanceof Date ? doc.ai.attemptedAt : new Date(doc.ai.attemptedAt || doc.createdAt || Date.now()),
+            processedAt: doc.ai.processedAt ? (doc.ai.processedAt instanceof Date ? doc.ai.processedAt : new Date(doc.ai.processedAt)) : null,
+            error: doc.ai.error ?? null,
+          }
+        : null,
       createdAt: doc.createdAt instanceof Date ? doc.createdAt : new Date(doc.createdAt),
       updatedAt: doc.updatedAt instanceof Date ? doc.updatedAt : new Date(doc.updatedAt),
       media: mediaList,
@@ -702,6 +732,173 @@ export class ComplaintService {
             logger.warn('Failed to record duplicate auto-detection audit log', {
               error: (auditErr as Error).message,
             });
+          }
+        }
+
+        // Step 3.6: AI Classification & Enrichment (M5.6)
+        if (context.skipAi !== true) {
+          const attemptedAt = new Date();
+          try {
+            let imageUrl: string | undefined;
+            if (storedFiles.length > 0 && storedFiles[0].url) {
+              const u = storedFiles[0].url;
+              if (u.startsWith('http://') || u.startsWith('https://')) {
+                imageUrl = u;
+              }
+            }
+
+            const aiResponse = await AIClient.classify({
+              title: input.title.trim(),
+              description: input.description.trim(),
+              latitude: input.latitude,
+              longitude: input.longitude,
+              imageUrl,
+            });
+
+            if (
+              aiResponse &&
+              typeof aiResponse.category === 'string' &&
+              typeof aiResponse.severity === 'string'
+            ) {
+              const processedAt = new Date();
+              ComplaintStateMachine.validateTransition(
+                complaint.status,
+                ComplaintStatus.AI_PROCESSED,
+                SYSTEM_ROLE
+              );
+
+              complaint.suggestedCategory = (
+                Object.values(ComplaintCategory) as string[]
+              ).includes(aiResponse.category)
+                ? (aiResponse.category as ComplaintCategory)
+                : null;
+              complaint.suggestedSeverity = (
+                Object.values(SeverityLevel) as string[]
+              ).includes(aiResponse.severity)
+                ? (aiResponse.severity as SeverityLevel)
+                : null;
+
+              complaint.ai = {
+                confidence:
+                  typeof aiResponse.confidence === 'number'
+                    ? Math.max(0, Math.min(1, aiResponse.confidence))
+                    : 0,
+                departmentCode:
+                  typeof aiResponse.departmentCode === 'string'
+                    ? aiResponse.departmentCode
+                    : null,
+                keywords: Array.isArray(aiResponse.keywords)
+                  ? aiResponse.keywords
+                  : [],
+                duplicateScore:
+                  typeof aiResponse.duplicateScore === 'number'
+                    ? Math.max(0, aiResponse.duplicateScore)
+                    : 0,
+                modelVersion: aiResponse.modelVersion || 'rule-engine-v1',
+                isProcessed: true,
+                attemptedAt,
+                processedAt,
+                error: null,
+              };
+
+              complaint.status = ComplaintStatus.AI_PROCESSED;
+              complaint.statusHistory.push({
+                fromStatus: ComplaintStatus.SUBMITTED,
+                toStatus: ComplaintStatus.AI_PROCESSED,
+                changedById: null,
+                comment: `AI classification complete: suggested category ${aiResponse.category}, severity ${aiResponse.severity} (confidence: ${((aiResponse.confidence ?? 0) * 100).toFixed(1)}%)`,
+                createdAt: processedAt,
+              });
+
+              await complaint.save();
+
+              const prevPrimary = createdResult?.primaryComplaint;
+              createdResult = ComplaintService.mapDocToResult(complaint);
+              if (prevPrimary && createdResult) {
+                createdResult.primaryComplaint = prevPrimary;
+              }
+
+              try {
+                await AuditService.log({
+                  userId: context.citizenId,
+                  action: 'AI_PROCESS_COMPLAINT',
+                  entity: 'Complaint',
+                  entityId: complaint._id.toString(),
+                  newValues: {
+                    suggestedCategory: complaint.suggestedCategory,
+                    suggestedSeverity: complaint.suggestedSeverity,
+                    confidence: complaint.ai.confidence,
+                    departmentCode: complaint.ai.departmentCode,
+                    keywords: complaint.ai.keywords,
+                    duplicateScore: complaint.ai.duplicateScore,
+                    modelVersion: complaint.ai.modelVersion,
+                  },
+                  ipAddress: context.ipAddress ?? null,
+                  userAgent: context.userAgent ?? null,
+                });
+              } catch (auditErr) {
+                logger.warn('Failed to record AI classification audit log', {
+                  complaintId: complaint._id.toString(),
+                  error: (auditErr as Error).message,
+                });
+              }
+            } else {
+              // Invalid AI response format; preserve SUBMITTED status and record error
+              complaint.ai = {
+                confidence: 0,
+                departmentCode: null,
+                keywords: [],
+                duplicateScore: 0,
+                modelVersion: 'rule-engine-v1',
+                isProcessed: false,
+                attemptedAt,
+                processedAt: null,
+                error: 'INVALID_AI_RESPONSE',
+              };
+              await complaint.save();
+
+              const prevPrimary = createdResult?.primaryComplaint;
+              createdResult = ComplaintService.mapDocToResult(complaint);
+              if (prevPrimary && createdResult) {
+                createdResult.primaryComplaint = prevPrimary;
+              }
+            }
+          } catch (aiError) {
+            const safeErrorCode =
+              aiError instanceof BadGatewayError
+                ? aiError.code
+                : (aiError as any)?.code || 'AI_SERVICE_UNAVAILABLE';
+            logger.warn(
+              'AI classification skipped or failed during complaint intake',
+              {
+                complaintId: complaint._id.toString(),
+                error: (aiError as Error).message,
+                code: safeErrorCode,
+              }
+            );
+
+            try {
+              complaint.ai = {
+                confidence: 0,
+                departmentCode: null,
+                keywords: [],
+                duplicateScore: 0,
+                modelVersion: 'rule-engine-v1',
+                isProcessed: false,
+                attemptedAt,
+                processedAt: null,
+                error: safeErrorCode,
+              };
+              await complaint.save();
+
+              const prevPrimary = createdResult?.primaryComplaint;
+              createdResult = ComplaintService.mapDocToResult(complaint);
+              if (prevPrimary && createdResult) {
+                createdResult.primaryComplaint = prevPrimary;
+              }
+            } catch {
+              // Document remains in SUBMITTED with null/default ai metadata
+            }
           }
         }
 

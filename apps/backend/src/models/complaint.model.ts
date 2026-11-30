@@ -41,6 +41,18 @@ export interface IGeoJSONPoint {
   coordinates: [number, number]; // [longitude, latitude]
 }
 
+export interface IAIMetadata {
+  confidence: number;
+  departmentCode?: string | null;
+  keywords: string[];
+  duplicateScore: number;
+  modelVersion: string;
+  isProcessed: boolean;
+  attemptedAt: Date;
+  processedAt?: Date | null;
+  error?: string | null;
+}
+
 export interface IComplaint {
   trackingNumber: string;
   citizenId: mongoose.Types.ObjectId;
@@ -52,6 +64,9 @@ export interface IComplaint {
   severity: SeverityLevel;
   suggestedSeverity?: SeverityLevel | null;
   status: ComplaintStatus;
+
+  // AI Prediction Metadata
+  ai?: IAIMetadata | null;
 
   // Geospatial Information
   latitude: number;
@@ -223,6 +238,54 @@ const GeoJSONPointSchema = new Schema<IGeoJSONPoint>(
   { _id: false }
 );
 
+const AIMetadataSubSchema = new Schema<IAIMetadata>(
+  {
+    confidence: {
+      type: Number,
+      min: [0, 'Confidence must be between 0 and 1'],
+      max: [1, 'Confidence must be between 0 and 1'],
+      default: 0,
+    },
+    departmentCode: {
+      type: String,
+      default: null,
+      trim: true,
+    },
+    keywords: {
+      type: [String],
+      default: [],
+    },
+    duplicateScore: {
+      type: Number,
+      min: [0, 'Duplicate score must be non-negative'],
+      default: 0,
+    },
+    modelVersion: {
+      type: String,
+      default: null,
+      trim: true,
+    },
+    isProcessed: {
+      type: Boolean,
+      default: false,
+    },
+    attemptedAt: {
+      type: Date,
+      default: Date.now,
+    },
+    processedAt: {
+      type: Date,
+      default: null,
+    },
+    error: {
+      type: String,
+      default: null,
+      trim: true,
+    },
+  },
+  { _id: false }
+);
+
 const ComplaintSchema = new Schema<IComplaint>(
   {
     trackingNumber: {
@@ -300,6 +363,10 @@ const ComplaintSchema = new Schema<IComplaint>(
       },
       default: ComplaintStatus.SUBMITTED,
       index: true,
+    },
+    ai: {
+      type: AIMetadataSubSchema,
+      default: null,
     },
 
     // Geospatial Coordinates
