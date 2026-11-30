@@ -618,8 +618,6 @@ export class ComplaintService {
           category: input.category,
           latitude: input.latitude,
           longitude: input.longitude,
-          title: input.title,
-          description: input.description,
         },
         radius,
         DEFAULT_DUPLICATE_TIME_WINDOW_DAYS
@@ -698,8 +696,6 @@ export class ComplaintService {
               category: input.category,
               latitude: input.latitude,
               longitude: input.longitude,
-              title: input.title,
-              description: input.description,
             },
             radius,
             DEFAULT_DUPLICATE_TIME_WINDOW_DAYS,
@@ -856,15 +852,6 @@ export class ComplaintService {
               ).includes(aiResponse.severity)
                 ? (aiResponse.severity as SeverityLevel)
                 : null;
-
-              // Apply confident AI suggestions automatically. Low-confidence
-              // suggestions remain reviewable for manual citizen/operator selection.
-              if (aiResponse.confidence >= 0.65 && complaint.suggestedCategory) {
-                complaint.category = complaint.suggestedCategory;
-              }
-              if (aiResponse.confidence >= 0.65 && complaint.suggestedSeverity) {
-                complaint.severity = complaint.suggestedSeverity;
-              }
 
               complaint.ai = {
                 confidence:
@@ -2161,28 +2148,6 @@ export class ComplaintService {
       );
 
       if (distance <= radiusMeters) {
-        let textSimilarity = 0;
-        if (input.title || input.description) {
-          const normalize = (value: string) =>
-            value.toLowerCase().replace(/[^a-z0-9\u0900-\u097f\s]/g, ' ').replace(/\s+/g, ' ').trim();
-          const incoming = normalize(`${input.title ?? ''} ${input.description ?? ''}`);
-          const existing = normalize(`${candidate.title ?? ''} ${candidate.description ?? ''}`);
-          const incomingTokens = new Set(incoming.split(' ').filter(Boolean));
-          const existingTokens = new Set(existing.split(' ').filter(Boolean));
-          if (incomingTokens.size && existingTokens.size) {
-            const intersection = [...incomingTokens].filter((token) => existingTokens.has(token)).length;
-            textSimilarity = intersection / new Set([...incomingTokens, ...existingTokens]).size;
-          }
-        }
-
-        // Exact or highly similar text strengthens a geospatial match. If text
-        // is unavailable (for legacy callers), preserve the location-only fallback.
-        if (input.title || input.description) {
-          if (textSimilarity < 0.18) {
-            continue;
-          }
-        }
-
         // If candidate is already a duplicate, resolve its root primary complaint (no duplicate chaining)
         if (candidate.isDuplicate && candidate.primaryComplaintId) {
           const rootPrimary = await ComplaintModel.findById(candidate.primaryComplaintId);

@@ -229,7 +229,7 @@ describe('Upvote & Duplicate Detection Unit Tests — M5.2', () => {
 
       expect(ComplaintModel.findByIdAndUpdate).toHaveBeenCalledWith(
         expect.any(mongoose.Types.ObjectId),
-        { $inc: { upvoteCount: 1 } },
+        { $inc: { upvoteCount: 1, priorityScore: 1.5 } },
         expect.anything()
       );
 
