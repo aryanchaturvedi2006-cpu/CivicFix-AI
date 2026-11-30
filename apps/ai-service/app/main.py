@@ -2,6 +2,11 @@ from fastapi import FastAPI
 from pydantic import BaseModel, Field
 
 from app.classifier import ClassificationResult, classify_complaint, model_report, text_similarity
+from app.similarity import (
+    SimilarityBatchRequest,
+    SimilarityBatchResponse,
+    compare_batch,
+)
 
 
 app = FastAPI(
@@ -51,3 +56,8 @@ async def predict(request: ClassificationRequest):
 @app.get("/model/report")
 async def report():
     return model_report()
+
+
+@app.post("/api/v1/similarity", response_model=SimilarityBatchResponse)
+async def similarity(request: SimilarityBatchRequest):
+    return compare_batch(request)

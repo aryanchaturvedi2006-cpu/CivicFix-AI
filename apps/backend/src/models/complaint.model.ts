@@ -41,6 +41,15 @@ export interface IGeoJSONPoint {
   coordinates: [number, number]; // [longitude, latitude]
 }
 
+export interface IAICandidateSimilarity {
+  candidateId: mongoose.Types.ObjectId;
+  similarityScore: number;
+  semanticScore?: number | null;
+  lexicalScore: number;
+  sharedKeywords: string[];
+  confidenceBand: 'LOW' | 'MEDIUM' | 'HIGH';
+}
+
 export interface IAIMetadata {
   confidence: number;
   departmentCode?: string | null;
@@ -51,6 +60,7 @@ export interface IAIMetadata {
   attemptedAt: Date;
   processedAt?: Date | null;
   error?: string | null;
+  candidateSimilarities?: IAICandidateSimilarity[];
 }
 
 export interface IComplaint {
@@ -239,6 +249,47 @@ const GeoJSONPointSchema = new Schema<IGeoJSONPoint>(
   { _id: false }
 );
 
+const AICandidateSimilaritySubSchema = new Schema<IAICandidateSimilarity>(
+  {
+    candidateId: {
+      type: Schema.Types.ObjectId,
+      ref: 'Complaint',
+      required: [true, 'Candidate ID is required'],
+    },
+    similarityScore: {
+      type: Number,
+      min: [0, 'Similarity score must be between 0 and 1'],
+      max: [1, 'Similarity score must be between 0 and 1'],
+      required: [true, 'Similarity score is required'],
+    },
+    semanticScore: {
+      type: Number,
+      min: [0, 'Semantic score must be between 0 and 1'],
+      max: [1, 'Semantic score must be between 0 and 1'],
+      default: null,
+    },
+    lexicalScore: {
+      type: Number,
+      min: [0, 'Lexical score must be between 0 and 1'],
+      max: [1, 'Lexical score must be between 0 and 1'],
+      required: [true, 'Lexical score is required'],
+    },
+    sharedKeywords: {
+      type: [String],
+      default: [],
+    },
+    confidenceBand: {
+      type: String,
+      enum: {
+        values: ['LOW', 'MEDIUM', 'HIGH'],
+        message: 'Invalid confidence band: {VALUE}',
+      },
+      default: 'LOW',
+    },
+  },
+  { _id: false }
+);
+
 const AIMetadataSubSchema = new Schema<IAIMetadata>(
   {
     confidence: {
@@ -282,6 +333,10 @@ const AIMetadataSubSchema = new Schema<IAIMetadata>(
       type: String,
       default: null,
       trim: true,
+    },
+    candidateSimilarities: {
+      type: [AICandidateSimilaritySubSchema],
+      default: [],
     },
   },
   { _id: false }

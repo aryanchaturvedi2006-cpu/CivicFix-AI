@@ -126,6 +126,14 @@ export interface ComplaintSubmissionResult {
     attemptedAt: Date;
     processedAt?: Date | null;
     error?: string | null;
+    candidateSimilarities?: Array<{
+      candidateId: string;
+      similarityScore: number;
+      semanticScore: number | null;
+      lexicalScore: number;
+      sharedKeywords: string[];
+      confidenceBand: 'LOW' | 'MEDIUM' | 'HIGH';
+    }>;
   } | null;
   createdAt: Date;
   updatedAt: Date;
@@ -414,6 +422,18 @@ export class ComplaintService {
             attemptedAt: doc.ai.attemptedAt instanceof Date ? doc.ai.attemptedAt : new Date(doc.ai.attemptedAt || doc.createdAt || Date.now()),
             processedAt: doc.ai.processedAt ? (doc.ai.processedAt instanceof Date ? doc.ai.processedAt : new Date(doc.ai.processedAt)) : null,
             error: doc.ai.error ?? null,
+            candidateSimilarities: Array.isArray(doc.ai.candidateSimilarities)
+              ? doc.ai.candidateSimilarities.map((cs: any) => ({
+                  candidateId: cs.candidateId?._id
+                    ? cs.candidateId._id.toString()
+                    : (cs.candidateId?.toString ? cs.candidateId.toString() : String(cs.candidateId)),
+                  similarityScore: typeof cs.similarityScore === 'number' ? cs.similarityScore : 0,
+                  semanticScore: typeof cs.semanticScore === 'number' ? cs.semanticScore : null,
+                  lexicalScore: typeof cs.lexicalScore === 'number' ? cs.lexicalScore : 0,
+                  sharedKeywords: Array.isArray(cs.sharedKeywords) ? cs.sharedKeywords : [],
+                  confidenceBand: cs.confidenceBand || 'LOW',
+                }))
+              : [],
           }
         : null,
       createdAt: doc.createdAt instanceof Date ? doc.createdAt : new Date(doc.createdAt),
@@ -973,6 +993,74 @@ export class ComplaintService {
             } catch {
               // Document remains in SUBMITTED with null/default ai metadata
             }
+          }
+        }
+
+        // Step 3.7: Advisory Similarity Comparison (M5.7C)
+        if (context.skipAi !== true) {
+          try {
+            const advisoryCandidates = await this.findAdvisorySimilarityCandidates(
+              {
+                category: input.category,
+                latitude: input.latitude,
+                longitude: input.longitude,
+              },
+              context.duplicateRadiusMeters ?? DEFAULT_DUPLICATE_RADIUS_METRES,
+              DEFAULT_DUPLICATE_TIME_WINDOW_DAYS,
+              complaint._id,
+              5
+            );
+
+            if (advisoryCandidates.length > 0) {
+              const simResponse = await AIClient.compareSimilarity({
+                target: {
+                  id: complaint._id.toString(),
+                  title: input.title.trim(),
+                  description: input.description.trim(),
+                },
+                candidates: advisoryCandidates,
+              });
+
+              if (simResponse && Array.isArray(simResponse.comparisons)) {
+                if (!complaint.ai) {
+                  complaint.ai = {
+                    confidence: 0,
+                    departmentCode: null,
+                    keywords: [],
+                    duplicateScore: 0,
+                    modelVersion: simResponse.modelVersion || 'rule-engine-v1',
+                    isProcessed: false,
+                    attemptedAt: new Date(),
+                    processedAt: null,
+                    error: null,
+                    candidateSimilarities: [],
+                  };
+                }
+                complaint.ai.candidateSimilarities = simResponse.comparisons.map((c) => ({
+                  candidateId: new mongoose.Types.ObjectId(c.candidateId),
+                  similarityScore: c.similarityScore,
+                  semanticScore: c.semanticScore,
+                  lexicalScore: c.lexicalScore,
+                  sharedKeywords: c.sharedKeywords,
+                  confidenceBand: c.confidenceBand,
+                }));
+                await complaint.save();
+
+                const prevPrimary = createdResult?.primaryComplaint;
+                createdResult = ComplaintService.mapDocToResult(complaint);
+                if (prevPrimary && createdResult) {
+                  createdResult.primaryComplaint = prevPrimary;
+                }
+              }
+            }
+          } catch (simErr) {
+            logger.warn(
+              'AI similarity comparison failed during intake; continuing without advisory similarity scores',
+              {
+                complaintId: complaint._id.toString(),
+                error: (simErr as Error).message,
+              }
+            );
           }
         }
 
@@ -2108,6 +2196,134 @@ export class ComplaintService {
     }
 
     return null;
+  }
+
+  /**
+   * Discovers candidate complaints for advisory AI similarity comparison.
+   * Finds up to maxCandidates (default 5) within geographic radius and time window,
+   * resolving duplicate candidates to their root primaries, deduplicating,
+   * and verifying root primaries satisfy both radius and time window constraints.
+   * Excludes REJECTED complaints and the current complaint itself.
+   * Returns only non-PII fields: id, title, description.
+   */
+  public async findAdvisorySimilarityCandidates(
+    input: {
+      category: ComplaintCategory;
+      latitude: number;
+      longitude: number;
+    },
+    radiusMeters = DEFAULT_DUPLICATE_RADIUS_METRES,
+    windowDays = DEFAULT_DUPLICATE_TIME_WINDOW_DAYS,
+    excludeComplaintId?: mongoose.Types.ObjectId | string,
+    maxCandidates = 5
+  ): Promise<Array<{ id: string; title: string; description: string }>> {
+    if (!ComplaintModel || typeof ComplaintModel.find !== 'function') {
+      return [];
+    }
+
+    const timeWindowStart = new Date(Date.now() - windowDays * 24 * 60 * 60 * 1000);
+    const filter: any = {
+      category: input.category,
+      status: { $nin: [ComplaintStatus.REJECTED] },
+      createdAt: { $gte: timeWindowStart },
+      location: {
+        $geoWithin: {
+          $centerSphere: [
+            [input.longitude, input.latitude],
+            radiusMeters / 6371000,
+          ],
+        },
+      },
+    };
+
+    if (excludeComplaintId) {
+      filter._id = {
+        $ne: mongoose.Types.ObjectId.isValid(excludeComplaintId)
+          ? new mongoose.Types.ObjectId(excludeComplaintId)
+          : excludeComplaintId,
+      };
+    }
+
+    const findResult = ComplaintModel.find(filter);
+    if (!findResult) {
+      return [];
+    }
+    const query = typeof (findResult as any).sort === 'function' ? (findResult as any).sort({ createdAt: 1 }) : findResult;
+    const rawCandidates = typeof (query as any).limit === 'function' ? await (query as any).limit(20) : await query;
+    if (!Array.isArray(rawCandidates)) {
+      return [];
+    }
+
+    const seenPrimaryIds = new Set<string>();
+    const advisoryList: Array<{ id: string; title: string; description: string }> = [];
+
+    for (const candidate of rawCandidates) {
+      if (excludeComplaintId && candidate._id.toString() === excludeComplaintId.toString()) {
+        continue;
+      }
+
+      let targetDoc = candidate;
+      if (candidate.isDuplicate && candidate.primaryComplaintId) {
+        const rootPrimary = await ComplaintModel.findById(candidate.primaryComplaintId);
+        if (
+          !rootPrimary ||
+          rootPrimary.isDuplicate ||
+          rootPrimary.status === ComplaintStatus.REJECTED
+        ) {
+          continue;
+        }
+        if (excludeComplaintId && rootPrimary._id.toString() === excludeComplaintId.toString()) {
+          continue;
+        }
+        // Validate root primary satisfies time window
+        const rootCreated =
+          rootPrimary.createdAt instanceof Date
+            ? rootPrimary.createdAt
+            : new Date(rootPrimary.createdAt);
+        if (rootCreated < timeWindowStart) {
+          continue;
+        }
+        // Validate root primary satisfies radius
+        const rootDist = calculateHaversineDistance(
+          input.latitude,
+          input.longitude,
+          rootPrimary.latitude,
+          rootPrimary.longitude
+        );
+        if (rootDist > radiusMeters) {
+          continue;
+        }
+        targetDoc = rootPrimary;
+      } else {
+        const candDist = calculateHaversineDistance(
+          input.latitude,
+          input.longitude,
+          candidate.latitude,
+          candidate.longitude
+        );
+        if (candDist > radiusMeters) {
+          continue;
+        }
+      }
+
+      const primaryIdStr = targetDoc._id.toString();
+      if (seenPrimaryIds.has(primaryIdStr)) {
+        continue;
+      }
+      seenPrimaryIds.add(primaryIdStr);
+
+      advisoryList.push({
+        id: primaryIdStr,
+        title: targetDoc.title,
+        description: targetDoc.description,
+      });
+
+      if (advisoryList.length >= maxCandidates) {
+        break;
+      }
+    }
+
+    return advisoryList;
   }
 
   /**
