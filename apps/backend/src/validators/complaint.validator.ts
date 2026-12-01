@@ -136,6 +136,8 @@ export const baseComplaintFilterFields = {
       errorMap: () => ({ message: 'Invalid severity level' }),
     })
     .optional(),
+  priority: z.enum(['CRITICAL', 'HIGH', 'MEDIUM', 'LOW']).optional(),
+  sort: z.enum(['priority', 'newest']).optional(),
   from: z
     .string()
     .trim()

@@ -240,6 +240,11 @@ describe('M5.6 — AI Complaint Enrichment Unit Tests', () => {
     expect(result.ai?.modelVersion).toBe('rule-engine-v1');
     expect(result.ai?.error).toBeNull();
     expect(result.ai?.processedAt).toBeInstanceOf(Date);
+    expect(result.priority).toMatchObject({
+      level: 'HIGH',
+      score: result.priorityScore,
+    });
+    expect(result.priority?.reasons.join(' ')).toContain('high severity');
 
     // Verify statusHistory recorded transition
     const lastHistory = result.statusHistory[result.statusHistory.length - 1];
@@ -278,6 +283,31 @@ describe('M5.6 — AI Complaint Enrichment Unit Tests', () => {
     expect(result.ai?.error).toBe('AI_SERVICE_TIMEOUT');
     expect(result.ai?.confidence).toBe(0);
     expect(result.ai?.processedAt).toBeNull();
+    expect(result.priority).toBeDefined();
+    expect(result.priority?.score).toBe(result.priorityScore);
+  });
+
+  it('assigns a critical priority for a severe immediate safety risk', async () => {
+    vi.mocked(AIClient.classify).mockResolvedValue({
+      category: 'STREETLIGHT',
+      severity: 'CRITICAL',
+      confidence: 0.96,
+      departmentCode: 'ELECTRICAL',
+      keywords: ['exposed wires', 'sparking'],
+      duplicateScore: 0,
+      modelVersion: 'rule-engine-v1',
+    });
+
+    const result = await service.submitComplaint({
+      ...sampleInput,
+      category: ComplaintCategory.STREETLIGHT,
+      title: 'Sparking live electrical wires',
+      description: 'Exposed live wires are sparking beside a crowded bus stop; 60 residents are at risk.',
+    }, sampleContext);
+
+    expect(result.priority?.level).toBe('CRITICAL');
+    expect(result.priority?.score).toBeGreaterThanOrEqual(80);
+    expect(result.priority?.estimatedAffected).toBe(60);
   });
 
   it('Test 3: Graceful fallback on AI 502 / network error preserves SUBMITTED status', async () => {
@@ -493,5 +523,14 @@ describe('M5.6 — AI Complaint Enrichment Unit Tests', () => {
     expect(result.ai).toBeNull();
     expect(result.trackingNumber).toBe('CF-20260101-LEGACY01');
     expect(result.status).toBe(ComplaintStatus.SUBMITTED);
+    expect(result.priority.score).toBe(
+      ComplaintService.calculatePriorityScore(
+        ComplaintCategory.ROAD_DAMAGE,
+        SeverityLevel.MEDIUM,
+        0,
+        legacyDoc.createdAt,
+        legacyDoc.createdAt
+      )
+    );
   });
 });

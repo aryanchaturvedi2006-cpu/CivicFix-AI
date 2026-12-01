@@ -142,6 +142,24 @@ describe('ComplaintService.mapDocToResult citizen privacy', () => {
   });
 });
 
+describe('Complaint priority query behavior', () => {
+  it('filters stored priority scores by the selected priority band', () => {
+    expect(ComplaintService.buildFilterQuery({}, { priority: 'CRITICAL' })).toEqual({
+      priorityScore: { $gte: 80 },
+    });
+  });
+
+  it('sorts the administrator complaint list by score before creation time', async () => {
+    const query = createMockQuery([]);
+    vi.mocked(ComplaintModel.find).mockReturnValue(query as any);
+    vi.mocked(ComplaintModel.countDocuments).mockResolvedValue(0 as any);
+
+    await new ComplaintService({} as IStorageProvider).listAllComplaints({ sort: 'priority' });
+
+    expect(query.sort).toHaveBeenCalledWith({ priorityScore: -1, createdAt: -1 });
+  });
+});
+
 describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose M3)', () => {
   let mockStorage: IStorageProvider;
   let mockSession: {

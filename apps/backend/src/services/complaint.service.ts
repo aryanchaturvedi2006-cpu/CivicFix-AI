@@ -24,6 +24,12 @@ import { AppError, NotFoundError, ValidationError, ConflictError, InternalServer
 import { logger } from '../utils/logger.util.js';
 import { ComplaintStateMachine, SYSTEM_ROLE } from './state-machine.service.js';
 import { AIClient } from './ai-client.service.js';
+import {
+  assessComplaintPriority,
+  ComplaintPriorityAssessment,
+  ComplaintPriorityLevel,
+  getPriorityScoreRange,
+} from './priority-scoring.service.js';
 
 export const DEFAULT_DUPLICATE_RADIUS_METRES = env.DUPLICATE_RADIUS_METERS;
 export const DEFAULT_DUPLICATE_TIME_WINDOW_DAYS = env.DUPLICATE_TIME_WINDOW_DAYS;
@@ -120,6 +126,7 @@ export interface ComplaintSubmissionResult {
   } | null;
   upvoteCount?: number;
   priorityScore?: number;
+  priority: ComplaintPriorityAssessment;
   slaDeadline?: Date | null;
   slaBreached?: boolean;
   isEscalated?: boolean;
@@ -220,6 +227,8 @@ export interface ComplaintFilterOptions {
   status?: ComplaintStatus;
   category?: ComplaintCategory;
   severity?: SeverityLevel;
+  priority?: ComplaintPriorityLevel;
+  sort?: 'priority' | 'newest';
   from?: string | Date;
   to?: string | Date;
   search?: string;
@@ -240,7 +249,7 @@ export class ComplaintService {
   private readonly storage: IStorageProvider;
 
   /**
-   * Calculates a bounded 0-100 priority score.
+   * Calculates the baseline 0-100 score before text-derived safety and impact adjustments.
    * Severity is the strongest signal, followed by upvotes, complaint age,
    * and a category-specific municipal response weight.
    */
@@ -248,7 +257,8 @@ export class ComplaintService {
     category: ComplaintCategory,
     severity: SeverityLevel,
     upvotes: number,
-    createdAt: Date | string
+    createdAt: Date | string,
+    evaluatedAt: Date | string = new Date()
   ): number {
     const severityWeight: Record<SeverityLevel, number> = {
       [SeverityLevel.LOW]: 10,
@@ -265,13 +275,20 @@ export class ComplaintService {
       [ComplaintCategory.OTHER]: 10,
     };
 
-    const ageMs = Math.max(0, Date.now() - new Date(createdAt).getTime());
+    const safeCategory = categoryWeight[category] === undefined ? ComplaintCategory.OTHER : category;
+    const safeSeverity = severityWeight[severity] === undefined ? SeverityLevel.MEDIUM : severity;
+    const parsedCreatedAt = new Date(createdAt).getTime();
+    const parsedEvaluationTime = new Date(evaluatedAt).getTime();
+    const ageMs = Number.isFinite(parsedCreatedAt) && Number.isFinite(parsedEvaluationTime)
+      ? Math.max(0, parsedEvaluationTime - parsedCreatedAt)
+      : 0;
     const ageHours = ageMs / (60 * 60 * 1000);
     const ageScore = Math.min(20, ageHours * 0.25);
-    const upvoteScore = Math.min(15, Math.max(0, upvotes) * 1.5);
+    const safeUpvotes = Number.isFinite(upvotes) ? Math.max(0, upvotes) : 0;
+    const upvoteScore = Math.min(15, safeUpvotes * 1.5);
     return Math.min(
       100,
-      Math.round(severityWeight[severity] + upvoteScore + ageScore + categoryWeight[category])
+      Math.round(severityWeight[safeSeverity] + upvoteScore + ageScore + categoryWeight[safeCategory])
     );
   }
 
@@ -383,6 +400,27 @@ export class ComplaintService {
         }))
       : [];
 
+    const category = Object.values(ComplaintCategory).includes(doc.category)
+      ? doc.category
+      : ComplaintCategory.OTHER;
+    const severity = Object.values(SeverityLevel).includes(doc.suggestedSeverity)
+      ? doc.suggestedSeverity
+      : Object.values(SeverityLevel).includes(doc.severity)
+        ? doc.severity
+        : SeverityLevel.MEDIUM;
+    const upvoteCount = typeof doc.upvoteCount === 'number' && Number.isFinite(doc.upvoteCount)
+      ? doc.upvoteCount
+      : 0;
+    const createdAt = doc.createdAt ? new Date(doc.createdAt) : new Date();
+    const priority = assessComplaintPriority({
+      category,
+      severity,
+      title: doc.title,
+      description: doc.description,
+      upvotes: upvoteCount,
+      baseScore: ComplaintService.calculatePriorityScore(category, severity, upvoteCount, createdAt, createdAt),
+    });
+
     return {
       id: complaintId,
       trackingNumber: doc.trackingNumber,
@@ -411,15 +449,9 @@ export class ComplaintService {
             upvoteCount: typeof doc.primaryComplaintId.upvoteCount === 'number' ? doc.primaryComplaintId.upvoteCount : 0,
           }
         : null,
-      upvoteCount: typeof doc.upvoteCount === 'number' ? doc.upvoteCount : 0,
-      priorityScore: typeof doc.priorityScore === 'number'
-        ? doc.priorityScore
-        : ComplaintService.calculatePriorityScore(
-            doc.category,
-            doc.severity,
-            typeof doc.upvoteCount === 'number' ? doc.upvoteCount : 0,
-            doc.createdAt
-          ),
+      upvoteCount,
+      priorityScore: priority.score,
+      priority,
       slaDeadline: doc.slaDeadline ? new Date(doc.slaDeadline) : null,
       slaBreached: doc.slaBreached ?? false,
       isEscalated: doc.isEscalated ?? false,
@@ -664,12 +696,18 @@ export class ComplaintService {
           description: input.description.trim(),
           category: input.category,
           severity: SeverityLevel.MEDIUM,
-          priorityScore: ComplaintService.calculatePriorityScore(
-            input.category,
-            SeverityLevel.MEDIUM,
-            0,
-            new Date()
-          ),
+          priorityScore: assessComplaintPriority({
+            category: input.category,
+            severity: SeverityLevel.MEDIUM,
+            title: input.title,
+            description: input.description,
+            baseScore: ComplaintService.calculatePriorityScore(
+              input.category,
+              SeverityLevel.MEDIUM,
+              0,
+              new Date()
+            ),
+          }).score,
           status: ComplaintStatus.SUBMITTED,
           latitude: input.latitude,
           longitude: input.longitude,
@@ -895,12 +933,19 @@ export class ComplaintService {
               };
 
               complaint.status = ComplaintStatus.AI_PROCESSED;
-              complaint.priorityScore = ComplaintService.calculatePriorityScore(
-                complaint.category,
-                complaint.suggestedSeverity ?? complaint.severity,
-                complaint.upvoteCount ?? 0,
-                complaint.createdAt
-              );
+              complaint.priorityScore = assessComplaintPriority({
+                category: complaint.category,
+                severity: complaint.suggestedSeverity ?? complaint.severity,
+                title: complaint.title,
+                description: complaint.description,
+                upvotes: complaint.upvoteCount ?? 0,
+                baseScore: ComplaintService.calculatePriorityScore(
+                  complaint.category,
+                  complaint.suggestedSeverity ?? complaint.severity,
+                  complaint.upvoteCount ?? 0,
+                  complaint.createdAt
+                ),
+              }).score;
               complaint.statusHistory.push({
                 fromStatus: ComplaintStatus.SUBMITTED,
                 toStatus: ComplaintStatus.AI_PROCESSED,
@@ -1323,6 +1368,13 @@ export class ComplaintService {
       filter.severity = options.severity;
     }
 
+    if (options.priority) {
+      const [minScore, maxScore] = getPriorityScoreRange(options.priority);
+      filter.priorityScore = maxScore === 100
+        ? { $gte: minScore }
+        : { $gte: minScore, $lte: maxScore };
+    }
+
     if (options.from || options.to) {
       const dateQuery: Record<string, unknown> = {};
       if (options.from) {
@@ -1440,10 +1492,13 @@ export class ComplaintService {
     const skip = (page - 1) * limit;
 
     const filter = ComplaintService.buildFilterQuery({}, options);
+    const sort: Record<string, 1 | -1> = options.sort === 'priority'
+      ? { priorityScore: -1, createdAt: -1 }
+      : { createdAt: -1 };
 
     const [docs, total] = await Promise.all([
       ComplaintModel.find(filter)
-        .sort({ createdAt: -1 })
+        .sort(sort)
         .skip(skip)
         .limit(limit),
       ComplaintModel.countDocuments(filter),

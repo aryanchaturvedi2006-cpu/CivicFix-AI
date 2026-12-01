@@ -323,5 +323,21 @@ describe('Complaint Validator Unit Tests', () => {
       });
       expect(result.success).toBe(false);
     });
+
+    describe('Priority filter validation', () => {
+      it('accepts a supported priority filter and priority sort', () => {
+        const result = listAllComplaintsSchema.query.safeParse({
+          priority: 'CRITICAL',
+          sort: 'priority',
+        });
+
+        expect(result.success).toBe(true);
+      });
+
+      it('rejects unsupported priority and sort values', () => {
+        expect(listAllComplaintsSchema.query.safeParse({ priority: 'URGENT' }).success).toBe(false);
+        expect(listAllComplaintsSchema.query.safeParse({ sort: 'random' }).success).toBe(false);
+      });
+    });
   });
 });
