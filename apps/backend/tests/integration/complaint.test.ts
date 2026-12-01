@@ -664,7 +664,7 @@ describe('Complaint Intake API Integration Tests (POST /api/v1/complaints)', () 
       expect(res.status).toBe(200);
       expect(res.body.success).toBe(true);
       expect(res.body.data.id).toBe(validComplaintId);
-      expect(mockService.getComplaintById).toHaveBeenCalledWith(validComplaintId);
+      expect(mockService.getComplaintById).toHaveBeenCalledWith(validComplaintId, Role.CITIZEN);
     });
 
     it('should reject request without Authorization header with 401 UNAUTHORIZED', async () => {

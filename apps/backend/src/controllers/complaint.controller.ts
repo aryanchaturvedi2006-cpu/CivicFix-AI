@@ -84,7 +84,7 @@ export class ComplaintController {
       }
 
       const service = getComplaintService();
-      const complaint = await service.getComplaintById(id);
+      const complaint = await service.getComplaintById(id, req.user.role);
 
       if (!complaint) {
         throw new NotFoundError(`Complaint with ID '${id}' not found`, 'COMPLAINT_NOT_FOUND');
@@ -161,7 +161,7 @@ export class ComplaintController {
       }
 
       const service = getComplaintService();
-      const complaint = await service.getComplaintByTrackingNumber(trackingNumber);
+      const complaint = await service.getComplaintByTrackingNumber(trackingNumber, req.user.role);
 
       if (!complaint) {
         throw new NotFoundError(

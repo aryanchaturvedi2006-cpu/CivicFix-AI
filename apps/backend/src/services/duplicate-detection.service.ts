@@ -6,7 +6,7 @@ import { ComplaintModel, DuplicateCandidateReviewStatus, DuplicateReviewStatus }
 import { AIClient, AISimilarityConfidenceBand } from './ai-client.service.js';
 import { AuditService } from './audit.service.js';
 import { calculateHaversineDistance } from '../utils/geo.util.js';
-import { ForbiddenError, NotFoundError, ValidationError } from '../utils/errors.js';
+import { ConflictError, ForbiddenError, NotFoundError, ValidationError } from '../utils/errors.js';
 import { logger } from '../utils/logger.util.js';
 
 export interface DuplicateThresholds {
@@ -584,6 +584,11 @@ export class DuplicateDetectionService {
           'FORBIDDEN'
         );
       }
+    } else if (actor.role !== Role.ADMIN) {
+      throw new ForbiddenError(
+        'Access denied. Your role is not authorized to inspect duplicate suggestions.',
+        'FORBIDDEN'
+      );
     }
 
     const storedCandidates = Array.isArray(complaint.ai?.candidateSimilarities)
@@ -649,13 +654,26 @@ export class DuplicateDetectionService {
       fullSuggestions.some((s) => s.reviewStatus === 'PENDING' && s.similarityScore >= env.DUPLICATE_SIMILARITY_THRESHOLD);
 
     if (actor.role === Role.CITIZEN) {
+      // Dismissed suggestions must never reappear in citizen-facing results
+      const citizenVisibleSuggestions =
+        complaint.duplicateReviewStatus === 'DISMISSED'
+          ? []
+          : fullSuggestions.filter((s) => s.reviewStatus !== 'DISMISSED');
+
+      const citizenHasPendingWarning =
+        citizenVisibleSuggestions.length > 0 &&
+        (complaint.duplicateReviewStatus === 'PENDING_REVIEW' ||
+          citizenVisibleSuggestions.some(
+            (s) => s.reviewStatus === 'PENDING' && s.similarityScore >= env.DUPLICATE_SIMILARITY_THRESHOLD
+          ));
+
       return {
         complaintId: complaint._id.toString(),
         trackingNumber: complaint.trackingNumber,
         isDuplicate: Boolean(complaint.isDuplicate),
         duplicateReviewStatus: (complaint.duplicateReviewStatus || 'NONE') as DuplicateReviewStatus,
-        hasDuplicateWarning: hasPendingWarning,
-        suggestions: fullSuggestions.map((s) => this.toCitizenSafeSuggestion(s)),
+        hasDuplicateWarning: citizenHasPendingWarning,
+        suggestions: citizenVisibleSuggestions.map((s) => this.toCitizenSafeSuggestion(s)),
       };
     }
 
@@ -689,6 +707,10 @@ export class DuplicateDetectionService {
       isDuplicate: false,
       status: { $nin: [ComplaintStatus.REJECTED] },
     };
+
+    if (actor.role !== Role.ADMIN && actor.role !== Role.AUTHORITY) {
+      throw new ForbiddenError('Access denied. Insufficient permissions to list pending duplicate reviews.', 'FORBIDDEN');
+    }
 
     if (actor.role === Role.AUTHORITY) {
       if (!actor.departmentId) {
@@ -793,16 +815,12 @@ export class DuplicateDetectionService {
     };
   }
 
-  /**
-   * Allows Admin or Authority to reject/dismiss duplicate suggestion(s) on a complaint.
-   * Keeps the complaint active and preserves all citizen data.
-   */
-  public static async dismissDuplicateSuggestions(
+  private static validateDismissState(
+    complaint: any,
     complaintId: string,
-    input: { candidateId?: string; reason?: string },
-    actor: { id: string; role: Role; departmentId?: string | null }
+    normalizedCandidateId: string | undefined,
+    actor: { role: Role; departmentId?: string | null }
   ) {
-    const complaint = await ComplaintModel.findById(complaintId);
     if (!complaint) {
       throw new NotFoundError(`Complaint with ID '${complaintId}' not found`, 'COMPLAINT_NOT_FOUND');
     }
@@ -820,75 +838,252 @@ export class DuplicateDetectionService {
       }
     }
 
-    if (complaint.isDuplicate) {
-      throw new ValidationError(
+    if (complaint.isDuplicate || complaint.duplicateReviewStatus === 'CONFIRMED_DUPLICATE') {
+      throw new ConflictError(
         'Cannot dismiss suggestions on a complaint already confirmed as a duplicate.',
         'ALREADY_CONFIRMED_DUPLICATE'
       );
     }
 
-    const now = new Date();
-    const actorObjId = mongoose.Types.ObjectId.isValid(actor.id) ? new mongoose.Types.ObjectId(actor.id) : null;
     const candidates = complaint.ai?.candidateSimilarities || [];
 
-    if (input.candidateId) {
-      const target = candidates.find((c) => c.candidateId.toString() === input.candidateId);
+    if (normalizedCandidateId !== undefined) {
+      const target = candidates.find((c: any) => c.candidateId.toString() === normalizedCandidateId);
       if (!target) {
         throw new NotFoundError(
-          `Candidate suggestion '${input.candidateId}' not found on complaint '${complaintId}'`,
+          `Candidate suggestion '${normalizedCandidateId}' not found on complaint '${complaintId}'`,
           'CANDIDATE_NOT_FOUND'
         );
       }
-      target.reviewStatus = 'DISMISSED';
-      target.reviewedById = actorObjId;
-      target.reviewedAt = now;
-      target.reviewNotes = input.reason?.trim() || null;
+      if (target.reviewStatus === 'DISMISSED') {
+        throw new ConflictError(
+          `Candidate suggestion '${normalizedCandidateId}' has already been dismissed.`,
+          'ALREADY_DISMISSED'
+        );
+      }
+      if (target.reviewStatus === 'CONFIRMED') {
+        throw new ConflictError(
+          'Cannot dismiss a candidate suggestion that has already been confirmed.',
+          'ALREADY_CONFIRMED_DUPLICATE'
+        );
+      }
     } else {
-      for (const cs of candidates) {
-        if (cs.reviewStatus !== 'CONFIRMED') {
-          cs.reviewStatus = 'DISMISSED';
-          cs.reviewedById = actorObjId;
-          cs.reviewedAt = now;
-          cs.reviewNotes = input.reason?.trim() || null;
-        }
+      if (candidates.length === 0) {
+        throw new ValidationError(
+          'This complaint has no duplicate candidate suggestions to dismiss.',
+          'NO_DUPLICATE_SUGGESTIONS'
+        );
+      }
+      const pendingCandidates = candidates.filter((cs: any) => (cs.reviewStatus || 'PENDING') === 'PENDING');
+      if (complaint.duplicateReviewStatus === 'DISMISSED' || pendingCandidates.length === 0) {
+        throw new ConflictError(
+          'Duplicate suggestions on this complaint have already been dismissed.',
+          'ALREADY_DISMISSED'
+        );
+      }
+    }
+  }
+
+  /**
+   * Allows Admin or Authority to reject/dismiss duplicate suggestion(s) on a complaint.
+   * Uses atomic conditional updates so concurrent dismissals never overwrite each other,
+   * never overwrite confirmed duplicates, and never emit duplicate audit logs.
+   */
+  public static async dismissDuplicateSuggestions(
+    complaintId: string,
+    input: { candidateId?: string; reason?: string },
+    actor: { id: string; role: Role; departmentId?: string | null }
+  ) {
+    if (actor.role !== Role.ADMIN && actor.role !== Role.AUTHORITY) {
+      throw new ForbiddenError(
+        'Access denied. Only administrators or department authorities can dismiss duplicate suggestions.',
+        'FORBIDDEN'
+      );
+    }
+
+    let normalizedCandidateId: string | undefined;
+    if (input.candidateId !== undefined) {
+      normalizedCandidateId = input.candidateId.trim();
+      if (!normalizedCandidateId) {
+        throw new ValidationError('Candidate ID cannot be empty', 'INVALID_CANDIDATE_ID');
       }
     }
 
-    const stillPending = candidates.some((c) => (c.reviewStatus || 'PENDING') === 'PENDING');
-    if (!stillPending) {
-      complaint.duplicateReviewStatus = 'DISMISSED';
-      complaint.duplicateReviewedById = actorObjId;
-      complaint.duplicateReviewedAt = now;
-      complaint.duplicateReviewNotes = input.reason?.trim() || 'Duplicate suggestion dismissed by reviewer';
-    }
+    const existing = await ComplaintModel.findById(complaintId);
+    this.validateDismissState(existing, complaintId, normalizedCandidateId, actor);
 
-    await complaint.save();
+    const now = new Date();
+    const actorObjId = mongoose.Types.ObjectId.isValid(actor.id) ? new mongoose.Types.ObjectId(actor.id) : null;
+    const normalizedReason = input.reason?.trim() || null;
+
+    let resultDoc: any = null;
+
+    if (normalizedCandidateId !== undefined) {
+      const candidateObjId = mongoose.Types.ObjectId.isValid(normalizedCandidateId)
+        ? new mongoose.Types.ObjectId(normalizedCandidateId)
+        : normalizedCandidateId;
+
+      const dismissal = await ComplaintModel.updateOne(
+        {
+          _id: complaintId,
+          isDuplicate: { $ne: true },
+          duplicateReviewStatus: { $ne: 'CONFIRMED_DUPLICATE' },
+          'ai.candidateSimilarities': {
+            $elemMatch: {
+              candidateId: candidateObjId,
+              reviewStatus: { $nin: ['DISMISSED', 'CONFIRMED'] },
+            },
+          },
+        },
+        {
+          $set: {
+            'ai.candidateSimilarities.$[elem].reviewStatus': 'DISMISSED',
+            'ai.candidateSimilarities.$[elem].reviewedById': actorObjId,
+            'ai.candidateSimilarities.$[elem].reviewedAt': now,
+            'ai.candidateSimilarities.$[elem].reviewNotes': normalizedReason,
+          },
+        },
+        {
+          arrayFilters: [
+            {
+              'elem.candidateId': candidateObjId,
+              'elem.reviewStatus': { $nin: ['DISMISSED', 'CONFIRMED'] },
+            },
+          ],
+        }
+      );
+
+      if (dismissal.modifiedCount !== 1) {
+        const latest = await ComplaintModel.findById(complaintId);
+        this.validateDismissState(latest, complaintId, normalizedCandidateId, actor);
+        throw new ConflictError(
+          'Complaint state changed concurrently during duplicate dismissal. Please retry.',
+          'CONCURRENT_DISMISS_MODIFICATION'
+        );
+      }
+
+      const updated = await ComplaintModel.findById(complaintId);
+      if (!updated) {
+        throw new NotFoundError(`Complaint with ID '${complaintId}' not found`, 'COMPLAINT_NOT_FOUND');
+      }
+
+      resultDoc = updated;
+
+      const stillPending = (updated.ai?.candidateSimilarities || []).some(
+        (c: any) => (c.reviewStatus || 'PENDING') === 'PENDING'
+      );
+
+      if (!stillPending) {
+        const finalized = await ComplaintModel.updateOne(
+          {
+            _id: complaintId,
+            isDuplicate: { $ne: true },
+            duplicateReviewStatus: { $nin: ['DISMISSED', 'CONFIRMED_DUPLICATE'] },
+            'ai.candidateSimilarities': {
+              $not: { $elemMatch: { reviewStatus: { $nin: ['DISMISSED', 'CONFIRMED'] } } },
+            },
+          },
+          {
+            $set: {
+              duplicateReviewStatus: 'DISMISSED',
+              duplicateReviewedById: actorObjId,
+              duplicateReviewedAt: now,
+              duplicateReviewNotes: normalizedReason || 'Duplicate suggestion dismissed by reviewer',
+            },
+          }
+        );
+
+        const latestAfter = await ComplaintModel.findById(complaintId);
+        if (!latestAfter) {
+          throw new NotFoundError(`Complaint with ID '${complaintId}' not found`, 'COMPLAINT_NOT_FOUND');
+        }
+        if (
+          finalized.modifiedCount !== 1 &&
+          latestAfter.duplicateReviewStatus !== 'DISMISSED' &&
+          latestAfter.duplicateReviewStatus !== 'CONFIRMED_DUPLICATE' &&
+          !latestAfter.isDuplicate
+        ) {
+          logger.warn('Duplicate candidates were dismissed but the aggregate review status was not finalized', {
+            complaintId,
+          });
+        }
+        resultDoc = latestAfter;
+      }
+    } else {
+      const dismissal = await ComplaintModel.updateOne(
+        {
+          _id: complaintId,
+          isDuplicate: { $ne: true },
+          duplicateReviewStatus: { $nin: ['DISMISSED', 'CONFIRMED_DUPLICATE'] },
+          'ai.candidateSimilarities': {
+            $elemMatch: {
+              reviewStatus: { $nin: ['DISMISSED', 'CONFIRMED'] },
+            },
+          },
+        },
+        {
+          $set: {
+            'ai.candidateSimilarities.$[elem].reviewStatus': 'DISMISSED',
+            'ai.candidateSimilarities.$[elem].reviewedById': actorObjId,
+            'ai.candidateSimilarities.$[elem].reviewedAt': now,
+            'ai.candidateSimilarities.$[elem].reviewNotes': normalizedReason,
+            duplicateReviewStatus: 'DISMISSED',
+            duplicateReviewedById: actorObjId,
+            duplicateReviewedAt: now,
+            duplicateReviewNotes: normalizedReason || 'Duplicate suggestion dismissed by reviewer',
+          },
+        },
+        {
+          arrayFilters: [
+            {
+              'elem.reviewStatus': { $nin: ['DISMISSED', 'CONFIRMED'] },
+            },
+          ],
+        }
+      );
+
+      if (dismissal.modifiedCount !== 1) {
+        const latest = await ComplaintModel.findById(complaintId);
+        this.validateDismissState(latest, complaintId, undefined, actor);
+        throw new ConflictError(
+          'Complaint state changed concurrently during duplicate dismissal. Please retry.',
+          'CONCURRENT_DISMISS_MODIFICATION'
+        );
+      }
+
+      const updated = await ComplaintModel.findById(complaintId);
+      if (!updated) {
+        throw new NotFoundError(`Complaint with ID '${complaintId}' not found`, 'COMPLAINT_NOT_FOUND');
+      }
+
+      resultDoc = updated;
+    }
 
     try {
       await AuditService.log({
         userId: actor.id,
         action: 'DUPLICATE_SUGGESTION_DISMISSED',
         entity: 'Complaint',
-        entityId: complaint._id.toString(),
+        entityId: resultDoc._id.toString(),
         newValues: {
-          candidateId: input.candidateId || 'ALL',
-          reason: input.reason || null,
-          duplicateReviewStatus: complaint.duplicateReviewStatus,
+          candidateId: normalizedCandidateId || 'ALL',
+          reason: normalizedReason,
+          duplicateReviewStatus: resultDoc.duplicateReviewStatus,
           actorRole: actor.role,
         },
       });
     } catch (auditErr) {
       logger.warn('Failed to write audit log for duplicate dismissal', {
-        complaintId: complaint._id.toString(),
+        complaintId: resultDoc._id.toString(),
         error: (auditErr as Error).message,
       });
     }
 
     return {
-      complaintId: complaint._id.toString(),
-      trackingNumber: complaint.trackingNumber,
-      isDuplicate: complaint.isDuplicate,
-      duplicateReviewStatus: complaint.duplicateReviewStatus,
+      complaintId: resultDoc._id.toString(),
+      trackingNumber: resultDoc.trackingNumber,
+      isDuplicate: resultDoc.isDuplicate,
+      duplicateReviewStatus: resultDoc.duplicateReviewStatus,
       reviewedAt: now,
     };
   }
