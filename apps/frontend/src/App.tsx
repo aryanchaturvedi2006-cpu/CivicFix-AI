@@ -9,9 +9,9 @@ import { WorkerTasks, WorkerTaskDetail } from './pages/Worker';
 
 export default function App() {
   return <Routes>
+    <Route path="/login" element={<AuthPage />} />
+    <Route path="/register" element={<AuthPage registerMode />} />
     <Route element={<Layout />}>
-      <Route path="/login" element={<AuthPage />} />
-      <Route path="/register" element={<AuthPage registerMode />} />
       <Route element={<ProtectedRoute />}>
         <Route index element={<HomePage />} />
         <Route element={<ProtectedRoute roles={['CITIZEN']} />}>
