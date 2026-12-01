@@ -89,4 +89,119 @@ describe('Complaint priority scoring', () => {
     expect(getPriorityScoreRange('MEDIUM')).toEqual([35, 49]);
     expect(getPriorityScoreRange('LOW')).toEqual([0, 34]);
   });
+
+  it('adds complaint-age points deterministically for different evaluation timestamps', () => {
+    const createdAt = new Date('2026-01-01T00:00:00.000Z');
+    const atCreation = ComplaintService.calculatePriorityScore(
+      ComplaintCategory.GARBAGE,
+      SeverityLevel.MEDIUM,
+      0,
+      createdAt,
+      createdAt
+    );
+    const after40Hours = ComplaintService.calculatePriorityScore(
+      ComplaintCategory.GARBAGE,
+      SeverityLevel.MEDIUM,
+      0,
+      createdAt,
+      new Date('2026-01-02T16:00:00.000Z')
+    );
+    const after40HoursRepeat = ComplaintService.calculatePriorityScore(
+      ComplaintCategory.GARBAGE,
+      SeverityLevel.MEDIUM,
+      0,
+      createdAt,
+      new Date('2026-01-02T16:00:00.000Z')
+    );
+
+    expect(atCreation).toBe(35);
+    expect(after40Hours).toBe(45);
+    expect(after40HoursRepeat).toBe(after40Hours);
+  });
+
+  it('preserves stored priorityScore and aligns priority.score and priority.level in mapDocToResult', () => {
+    const doc = {
+      _id: '507f1f77bcf86cd799439011',
+      trackingNumber: 'CF-2026-0001',
+      citizenId: '507f1f77bcf86cd799439012',
+      title: 'Streetlight out',
+      description: 'Routine lamp replacement needed.',
+      category: ComplaintCategory.STREETLIGHT,
+      severity: SeverityLevel.MEDIUM,
+      suggestedSeverity: SeverityLevel.HIGH,
+      status: 'AI_PROCESSED',
+      latitude: 12.9716,
+      longitude: 77.5946,
+      upvoteCount: 2,
+      priorityScore: 82,
+      createdAt: new Date('2026-01-01T00:00:00.000Z'),
+      updatedAt: new Date('2026-01-01T01:00:00.000Z'),
+    };
+
+    const result = ComplaintService.mapDocToResult(doc);
+
+    expect(result.priorityScore).toBe(82);
+    expect(result.priority?.score).toBe(82);
+    expect(result.priority?.level).toBe('CRITICAL');
+  });
+
+  it('calculates priority with actual evaluation time when stored priorityScore is missing', () => {
+    const oldCreatedAt = new Date(Date.now() - 80 * 60 * 60 * 1000);
+    const legacyDoc = {
+      _id: '507f1f77bcf86cd799439013',
+      trackingNumber: 'CF-2026-0002',
+      citizenId: '507f1f77bcf86cd799439012',
+      title: 'Garbage pileup',
+      description: 'Bin has not been cleared.',
+      category: ComplaintCategory.GARBAGE,
+      severity: SeverityLevel.MEDIUM,
+      status: 'SUBMITTED',
+      latitude: 12.9716,
+      longitude: 77.5946,
+      upvoteCount: 0,
+      createdAt: oldCreatedAt,
+      updatedAt: oldCreatedAt,
+    };
+
+    const result = ComplaintService.mapDocToResult(legacyDoc);
+
+    expect(result.priorityScore).toBe(55);
+    expect(result.priority?.score).toBe(55);
+    expect(result.priority?.level).toBe('HIGH');
+  });
+
+  it('recalculates a higher priority score when AI classification upgrades severity', () => {
+    const createdAt = new Date('2026-01-01T00:00:00.000Z');
+    const evaluatedAt = new Date('2026-01-01T12:00:00.000Z');
+
+    const initialScore = assessComplaintPriority({
+      category: ComplaintCategory.WATER_LEAKAGE,
+      severity: SeverityLevel.MEDIUM,
+      title: 'Water pipe leaking',
+      description: 'Water is leaking on the main road.',
+      baseScore: ComplaintService.calculatePriorityScore(
+        ComplaintCategory.WATER_LEAKAGE,
+        SeverityLevel.MEDIUM,
+        0,
+        createdAt,
+        evaluatedAt
+      ),
+    }).score;
+
+    const upgradedScore = assessComplaintPriority({
+      category: ComplaintCategory.WATER_LEAKAGE,
+      severity: SeverityLevel.CRITICAL,
+      title: 'Water pipe leaking',
+      description: 'Water is leaking on the main road.',
+      baseScore: ComplaintService.calculatePriorityScore(
+        ComplaintCategory.WATER_LEAKAGE,
+        SeverityLevel.CRITICAL,
+        0,
+        createdAt,
+        evaluatedAt
+      ),
+    }).score;
+
+    expect(upgradedScore).toBeGreaterThan(initialScore);
+  });
 });
