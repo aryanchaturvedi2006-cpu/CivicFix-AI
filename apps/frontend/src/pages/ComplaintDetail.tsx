@@ -20,6 +20,12 @@ export default function ComplaintDetail() {
   const [proofPreview, setProofPreview] = useState<string | null>(null);
   const [upvoted, setUpvoted] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
+  const [feedback, setFeedback] = useState<any>(null);
+  const [feedbackLoading, setFeedbackLoading] = useState(false);
+  const [fbRating, setFbRating] = useState<number>(5);
+  const [fbSatisfaction, setFbSatisfaction] = useState<'SATISFIED' | 'PARTIALLY_SATISFIED' | 'NOT_SATISFIED'>('SATISFIED');
+  const [fbComment, setFbComment] = useState('');
+  const [fbSubmitting, setFbSubmitting] = useState(false);
 
   const fetchDetail = () => {
     api.get(`/complaints/${id}`)
@@ -39,6 +45,34 @@ export default function ComplaintDetail() {
   useEffect(() => {
     fetchDetail();
   }, [id, user]);
+
+  useEffect(() => {
+    if (!id || !item || !['RESOLVED', 'CLOSED'].includes(item.status)) return;
+    setFeedbackLoading(true);
+    api
+      .get(`/feedback/complaint/${id}`)
+      .then(({ data }) => setFeedback(data.data?.feedback || null))
+      .catch(() => {})
+      .finally(() => setFeedbackLoading(false));
+  }, [id, item?.status]);
+
+  const submitFeedback = async () => {
+    if (!id) return;
+    setFbSubmitting(true);
+    try {
+      const { data } = await api.post(`/feedback/${id}`, {
+        rating: fbRating,
+        satisfaction: fbSatisfaction,
+        comment: fbComment.trim(),
+      });
+      setFeedback(data.data);
+      toast.success('Thank you! Your feedback has been submitted.');
+    } catch (err: any) {
+      toast.error(err.response?.data?.error?.message || 'Could not submit feedback');
+    } finally {
+      setFbSubmitting(false);
+    }
+  };
 
   const upvote = async () => {
     if (user?.role !== 'CITIZEN') {
@@ -190,18 +224,116 @@ export default function ComplaintDetail() {
 
         <Card>
           <h2>{t.statusTimeline}</h2>
-          <div className="timeline">
-            {(item.statusHistory || []).map((event: any, index: number) => (
-              <div key={event.id || index}>
-                <i />
-                <div>
-                  <b>{event.toStatus.replaceAll('_', ' ')}</b>
-                  <span>{new Date(event.createdAt).toLocaleString()}</span>
-                  {event.comment && <p>{event.comment}</p>}
-                </div>
+          {(() => {
+            const history = [...(item.statusHistory || [])].sort(
+              (a: any, b: any) =>
+                new Date(a.createdAt || a.timestamp || item.createdAt).getTime() -
+                new Date(b.createdAt || b.timestamp || item.createdAt).getTime()
+            );
+            const reachedStatuses = new Set<string>([
+              item.status,
+              ...history.map((h: any) => h.toStatus),
+            ]);
+            const stages = [
+              {
+                key: 'SUBMITTED',
+                title: 'Complaint Submitted',
+                done: true,
+                time: item.createdAt,
+                remarks: 'Complaint registered by citizen.',
+              },
+              {
+                key: 'AI_PROCESSED',
+                title: 'AI Analysis Completed',
+                done: Boolean(item.ai?.processedAt || reachedStatuses.has('AI_PROCESSED')),
+                time: item.ai?.processedAt || history.find((h: any) => h.toStatus === 'AI_PROCESSED')?.createdAt,
+                remarks: item.ai?.category ? `Categorized as ${item.ai.category}` : undefined,
+              },
+              {
+                key: 'DEPARTMENT_ASSIGNED',
+                title: 'Assigned to Department',
+                done: Boolean(item.departmentId || item.department),
+                time: item.departmentId ? item.updatedAt : undefined,
+                remarks: item.department?.name ? `Department: ${item.department.name}` : undefined,
+              },
+              {
+                key: 'ASSIGNED',
+                title: 'Officer Assigned',
+                done: Boolean(
+                  (item.assignments && item.assignments.length > 0) ||
+                    reachedStatuses.has('ASSIGNED')
+                ),
+                time:
+                  item.assignments?.[0]?.assignedAt ||
+                  history.find((h: any) => h.toStatus === 'ASSIGNED')?.createdAt,
+                remarks: item.assignments?.[0]?.assignedTo?.fullName
+                  ? `Officer: ${item.assignments[0].assignedTo.fullName}`
+                  : undefined,
+              },
+              {
+                key: 'IN_PROGRESS',
+                title: 'Work In Progress',
+                done: reachedStatuses.has('IN_PROGRESS') || reachedStatuses.has('RESOLVED') || reachedStatuses.has('CLOSED'),
+                time: history.find((h: any) => h.toStatus === 'IN_PROGRESS')?.createdAt,
+                remarks: history.find((h: any) => h.toStatus === 'IN_PROGRESS')?.reason,
+              },
+              {
+                key: 'RESOLVED',
+                title: 'Resolved',
+                done: reachedStatuses.has('RESOLVED') || reachedStatuses.has('CLOSED'),
+                time: item.resolvedAt || history.find((h: any) => h.toStatus === 'RESOLVED')?.createdAt,
+                remarks:
+                  item.resolutionNote ||
+                  history.find((h: any) => h.toStatus === 'RESOLVED')?.reason,
+              },
+              {
+                key: 'CLOSED',
+                title: 'Closed',
+                done: reachedStatuses.has('CLOSED'),
+                time: history.find((h: any) => h.toStatus === 'CLOSED')?.createdAt,
+                remarks: history.find((h: any) => h.toStatus === 'CLOSED')?.reason,
+              },
+            ];
+
+            return (
+              <div className="timeline">
+                {stages.map((stage) => {
+                  const isCurrent =
+                    (stage.key === item.status) ||
+                    (stage.key === 'DEPARTMENT_ASSIGNED' && item.status === 'PENDING_REVIEW' && stage.done);
+                  const stateLabel = isCurrent ? 'Current' : stage.done ? 'Completed' : 'Pending';
+                  return (
+                    <div
+                      key={stage.key}
+                      style={{ opacity: stage.done || isCurrent ? 1 : 0.55 }}
+                    >
+                      <i
+                        style={{
+                          background: isCurrent
+                            ? '#f59e0b'
+                            : stage.done
+                              ? '#0f766e'
+                              : '#cbd5e1',
+                        }}
+                      />
+                      <div>
+                        <b>
+                          {stage.title}{' '}
+                          <span className="muted" style={{ fontWeight: 500, fontSize: '12px' }}>
+                            ({stateLabel})
+                          </span>
+                        </b>
+                        {stage.time && (
+                          <span>{new Date(stage.time).toLocaleString()}</span>
+                        )}
+                        {stage.remarks && <p>{stage.remarks}</p>}
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
-            ))}
-          </div>
+            );
+          })()}
         </Card>
       </div>
 
@@ -234,6 +366,87 @@ export default function ComplaintDetail() {
           </div>
         </div>
       </Card>
+
+      {user?.role === 'CITIZEN' && ['RESOLVED', 'CLOSED'].includes(item.status) && (
+        <Card style={{ marginTop: '16px' }}>
+          <h2 style={{ marginBottom: '12px' }}>Citizen Feedback &amp; Rating</h2>
+          {feedbackLoading ? (
+            <Loader />
+          ) : feedback ? (
+            <div style={{ display: 'grid', gap: '8px' }}>
+              <div>
+                <strong>Rating:</strong> {feedback.rating} / 5
+              </div>
+              <div>
+                <strong>Satisfaction:</strong> {String(feedback.satisfaction).replaceAll('_', ' ')}
+              </div>
+              {feedback.comment && (
+                <div>
+                  <strong>Feedback:</strong> {feedback.comment}
+                </div>
+              )}
+              <div className="muted" style={{ fontSize: '12px' }}>
+                Submitted on {new Date(feedback.createdAt).toLocaleString()}
+              </div>
+            </div>
+          ) : (
+            <div style={{ display: 'grid', gap: '12px' }}>
+              <div>
+                <label style={{ display: 'block', fontWeight: 600, marginBottom: '6px' }}>
+                  Star Rating (1 to 5)
+                </label>
+                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                  {[1, 2, 3, 4, 5].map((star) => (
+                    <button
+                      key={star}
+                      type="button"
+                      className={fbRating === star ? 'btn btn-primary' : 'btn'}
+                      onClick={() => setFbRating(star)}
+                    >
+                      {star} {star === 1 ? 'Star' : 'Stars'}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div>
+                <label style={{ display: 'block', fontWeight: 600, marginBottom: '6px' }}>
+                  Resolution Satisfaction
+                </label>
+                <select
+                  value={fbSatisfaction}
+                  onChange={(e) => setFbSatisfaction(e.target.value as any)}
+                >
+                  <option value="SATISFIED">Satisfied</option>
+                  <option value="PARTIALLY_SATISFIED">Partially Satisfied</option>
+                  <option value="NOT_SATISFIED">Not Satisfied</option>
+                </select>
+              </div>
+              <div>
+                <label style={{ display: 'block', fontWeight: 600, marginBottom: '6px' }}>
+                  Written Feedback (Optional)
+                </label>
+                <textarea
+                  rows={3}
+                  maxLength={1000}
+                  value={fbComment}
+                  onChange={(e) => setFbComment(e.target.value)}
+                  placeholder="Share your experience with the resolution..."
+                />
+              </div>
+              <div>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={fbSubmitting}
+                  onClick={submitFeedback}
+                >
+                  {fbSubmitting ? 'Submitting...' : 'Submit Feedback'}
+                </button>
+              </div>
+            </div>
+          )}
+        </Card>
+      )}
 
       {(user?.role === 'AUTHORITY' || user?.role === 'ADMIN') && (
         <Card style={{ marginTop: '18px' }}>

@@ -1,8 +1,9 @@
 import bcrypt from 'bcrypt';
+import crypto from 'node:crypto';
 import { UserModel } from '../models/index.js';
 import { env } from '../config/env.js';
 import { Role } from '../constants/roles.js';
-import { ConflictError, UnauthorizedError, NotFoundError } from '../utils/errors.js';
+import { ConflictError, ForbiddenError, UnauthorizedError, NotFoundError } from '../utils/errors.js';
 import { TokenService, GeneratedTokens, TokenPayload } from './token.service.js';
 import { AuditService } from './audit.service.js';
 import { RegisterCitizenInput, LoginInput } from '../validators/auth.validator.js';
@@ -259,6 +260,141 @@ export class AuthService {
       departmentId: departmentIdStr,
       department: departmentObj,
       createdAt: user.createdAt,
+    };
+  }
+
+  /**
+   * Authenticates or registers a CITIZEN user via verified Google ID token.
+   * Strictly prohibited for ADMIN, AUTHORITY, and WORKER accounts.
+   */
+  public static async loginWithGoogle(
+    idToken: string,
+    userAgent?: string,
+    ipAddress?: string
+  ): Promise<AuthResult> {
+    if (!idToken || typeof idToken !== 'string') {
+      throw new UnauthorizedError('Google ID token is required.', 'INVALID_GOOGLE_TOKEN');
+    }
+
+    let tokenInfo: any;
+    try {
+      const response = await fetch(
+        `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(idToken)}`
+      );
+      if (!response.ok) {
+        throw new UnauthorizedError('Invalid or expired Google ID token.', 'INVALID_GOOGLE_TOKEN');
+      }
+      tokenInfo = await response.json();
+    } catch (err) {
+      if (err instanceof UnauthorizedError) throw err;
+      throw new UnauthorizedError('Unable to verify Google ID token.', 'GOOGLE_VERIFICATION_FAILED');
+    }
+
+    const emailVerified = tokenInfo?.email_verified === true || tokenInfo?.email_verified === 'true';
+    const googleSub = typeof tokenInfo?.sub === 'string' ? tokenInfo.sub.trim() : '';
+    const rawEmail = typeof tokenInfo?.email === 'string' ? tokenInfo.email : '';
+    const expSeconds = Number(tokenInfo?.exp || 0);
+
+    if (!emailVerified || !googleSub || !rawEmail) {
+      throw new UnauthorizedError('Google account email is not verified.', 'UNVERIFIED_GOOGLE_EMAIL');
+    }
+
+    if (!expSeconds || expSeconds * 1000 <= Date.now()) {
+      throw new UnauthorizedError('Google ID token has expired.', 'EXPIRED_GOOGLE_TOKEN');
+    }
+
+    if (!env.GOOGLE_CLIENT_ID) {
+      throw new UnauthorizedError(
+        'Google OAuth is not configured on the server.',
+        'GOOGLE_OAUTH_NOT_CONFIGURED'
+      );
+    }
+
+    if (tokenInfo?.aud !== env.GOOGLE_CLIENT_ID) {
+      throw new UnauthorizedError('Google token audience mismatch.', 'INVALID_GOOGLE_AUDIENCE');
+    }
+
+    const normalizedEmail = rawEmail.toLowerCase().trim();
+    let user = await UserModel.findOne({
+      $or: [{ googleId: googleSub }, { email: normalizedEmail }],
+    });
+
+    if (user) {
+      if (!user.isActive) {
+        throw new UnauthorizedError(
+          'Your account has been deactivated. Please contact support.',
+          'ACCOUNT_DEACTIVATED'
+        );
+      }
+
+      if (user.role !== Role.CITIZEN) {
+        throw new ForbiddenError(
+          'Google Sign-In is restricted to Citizen accounts only.',
+          'GOOGLE_AUTH_CITIZEN_ONLY'
+        );
+      }
+
+      if (user.googleId && user.googleId !== googleSub) {
+        throw new UnauthorizedError(
+          'This email is already linked to another Google account.',
+          'GOOGLE_ACCOUNT_MISMATCH'
+        );
+      }
+
+      if (!user.googleId) {
+        user.googleId = googleSub;
+        await user.save();
+      }
+    } else {
+      const randomSecret = crypto.randomBytes(32).toString('hex');
+      const passwordHash = await bcrypt.hash(randomSecret, env.BCRYPT_SALT_ROUNDS);
+      const displayName =
+        typeof tokenInfo?.name === 'string' && tokenInfo.name.trim()
+          ? tokenInfo.name.trim()
+          : normalizedEmail.split('@')[0];
+
+      user = await UserModel.create({
+        email: normalizedEmail,
+        googleId: googleSub,
+        passwordHash,
+        fullName: displayName,
+        role: Role.CITIZEN,
+        isActive: true,
+      });
+    }
+
+    const userIdStr = user._id ? user._id.toString() : (user as any).id;
+    const tokenPayload: TokenPayload = {
+      sub: userIdStr,
+      email: user.email,
+      role: Role.CITIZEN,
+      fullName: user.fullName,
+      departmentId: null,
+    };
+
+    const tokens = await TokenService.createSession(tokenPayload, userAgent, ipAddress);
+
+    await AuditService.log({
+      userId: userIdStr,
+      action: 'USER_GOOGLE_LOGIN',
+      entity: 'User',
+      entityId: userIdStr,
+      ipAddress,
+      userAgent,
+    });
+
+    return {
+      user: {
+        id: userIdStr,
+        email: user.email,
+        fullName: user.fullName,
+        phone: user.phone,
+        role: Role.CITIZEN,
+        departmentId: null,
+        department: null,
+        createdAt: user.createdAt,
+      },
+      tokens,
     };
   }
 }

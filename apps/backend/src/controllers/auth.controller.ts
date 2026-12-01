@@ -86,4 +86,21 @@ export class AuthController {
       next(error);
     }
   }
+
+  /**
+   * POST /api/v1/auth/google
+   */
+  public static async googleLogin(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const { idToken } = req.body;
+      const userAgent = req.headers['user-agent'];
+      const ipAddress = req.ip || req.socket.remoteAddress;
+
+      const result = await AuthService.loginWithGoogle(idToken, userAgent, ipAddress);
+
+      sendSuccess(res, result);
+    } catch (error) {
+      next(error);
+    }
+  }
 }
