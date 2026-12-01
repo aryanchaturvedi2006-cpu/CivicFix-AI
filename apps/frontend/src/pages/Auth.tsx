@@ -20,7 +20,7 @@ export default function AuthPage({ registerMode = false }: { registerMode?: bool
   const [phoneError, setPhoneError] = useState('');
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
-  const { login, register, logout } = useAuth();
+  const { login, loginWithGoogle, register, logout } = useAuth();
   const navigate = useNavigate();
 
   const validatePhone = (value: string): { valid: boolean; formatted: string; message?: string } => {
@@ -94,7 +94,12 @@ export default function AuthPage({ registerMode = false }: { registerMode?: bool
       toast.success(mode ? 'Account created' : 'Welcome back');
       navigate(user.role === 'CITIZEN' ? '/' : '/authority');
     } catch (error: any) {
+      if (!error.response) {
+        toast.error('Unable to reach authentication server. Please ensure the backend service is running.');
+        return;
+      }
       const apiError = error.response?.data?.error;
+      const fallbackMessage = apiError?.message || error.response?.data?.message || 'Authentication failed';
       const details = Array.isArray(apiError?.details) ? apiError.details : [];
       if (details.length > 0) {
         const nextErrors: Record<string, string> = {};
@@ -104,9 +109,9 @@ export default function AuthPage({ registerMode = false }: { registerMode?: bool
           if (key && d.message) nextErrors[key] = d.message;
         });
         setFieldErrors(nextErrors);
-        toast.error(details[0]?.message || apiError?.message || 'Authentication failed');
+        toast.error(details[0]?.message || fallbackMessage);
       } else {
-        toast.error(apiError?.message || 'Authentication failed');
+        toast.error(fallbackMessage);
       }
     } finally {
       setBusy(false);
@@ -331,6 +336,42 @@ export default function AuthPage({ registerMode = false }: { registerMode?: bool
           <button className="btn btn-primary btn-wide" disabled={busy} style={{ marginTop: '6px', height: '44px' }}>
             {busy ? 'Please wait...' : mode ? 'Create account' : panel === 'admin' ? 'Sign in as Admin' : 'Sign in as User'}
           </button>
+
+          {(mode || panel === 'user') && (
+            <button
+              type="button"
+              className="btn btn-wide"
+              disabled={busy}
+              style={{ marginTop: '8px', height: '42px', border: '1px solid var(--border)', background: '#ffffff', color: 'var(--ink)' }}
+              onClick={() => {
+                const clientId = import.meta.env.VITE_GOOGLE_CLIENT_ID;
+                const googleAccounts = (window as any).google?.accounts?.id;
+                if (!clientId || !googleAccounts) {
+                  toast.error('Google Sign-In requires VITE_GOOGLE_CLIENT_ID and Google Identity Services.');
+                  return;
+                }
+                googleAccounts.initialize({
+                  client_id: clientId,
+                  callback: async (resp: any) => {
+                    if (!resp?.credential) return;
+                    setBusy(true);
+                    try {
+                      await loginWithGoogle(resp.credential);
+                      toast.success('Welcome to CivicFix AI');
+                      navigate('/');
+                    } catch (err: any) {
+                      toast.error(err.response?.data?.error?.message || 'Google Sign-In failed');
+                    } finally {
+                      setBusy(false);
+                    }
+                  },
+                });
+                googleAccounts.prompt();
+              }}
+            >
+              Continue with Google
+            </button>
+          )}
 
           {panel === 'user' && (
             <button

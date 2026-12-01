@@ -5,6 +5,7 @@ import { departmentRoutes } from './department.routes.js';
 import { workerRoutes } from './worker.routes.js';
 import { notificationRoutes } from './notification.routes.js';
 import { analyticsRoutes } from './analytics.routes.js';
+import feedbackRoutes from './feedback.routes.js';
 import { AIClient } from '../services/ai-client.service.js';
 import { sendSuccess } from '../utils/response.util.js';
 
@@ -50,5 +51,6 @@ router.use('/departments', departmentRoutes);
 router.use('/worker', workerRoutes);
 router.use('/notifications', notificationRoutes);
 router.use('/analytics', analyticsRoutes);
+router.use('/feedback', feedbackRoutes);
 
 export const apiRouter = router;

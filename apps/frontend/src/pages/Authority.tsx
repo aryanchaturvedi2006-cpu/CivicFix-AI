@@ -23,6 +23,76 @@ export function AuthorityDashboard() {
   const [priority, setPriority] = useState('');
   const [sort, setSort] = useState('newest');
   const [overview, setOverview] = useState<any>(null);
+  const [pendingDuplicates, setPendingDuplicates] = useState<any[]>([]);
+  const [duplicatesLoading, setDuplicatesLoading] = useState(false);
+  const [duplicateActionId, setDuplicateActionId] = useState<string | null>(null);
+  const [feedbackData, setFeedbackData] = useState<{
+    items: any[];
+    totalCount: number;
+    averageRating: number;
+    ratingDistribution: Record<number, number>;
+  } | null>(null);
+  const [feedbackLoading, setFeedbackLoading] = useState(false);
+  const [feedbackRatingFilter, setFeedbackRatingFilter] = useState('');
+
+  const isAuthorizedAdmin = user?.role === 'ADMIN' || user?.role === 'AUTHORITY';
+
+  const fetchPendingDuplicates = async () => {
+    if (!isAuthorizedAdmin) return;
+    setDuplicatesLoading(true);
+    try {
+      const { data } = await api.get('/complaints/duplicates/pending', { params: { limit: 20 } });
+      setPendingDuplicates(data.data?.items || data.data || []);
+    } catch {
+      // Non-blocking fallback
+    } finally {
+      setDuplicatesLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    fetchPendingDuplicates();
+  }, [user?.role]);
+
+  useEffect(() => {
+    if (!isAuthorizedAdmin) return;
+    setFeedbackLoading(true);
+    api
+      .get('/feedback/admin', {
+        params: { rating: feedbackRatingFilter || undefined },
+      })
+      .then(({ data }) => setFeedbackData(data.data || null))
+      .catch(() => {})
+      .finally(() => setFeedbackLoading(false));
+  }, [user?.role, feedbackRatingFilter]);
+
+  const handleConfirmDuplicate = async (complaintId: string, primaryComplaintId: string) => {
+    if (!isAuthorizedAdmin) return;
+    setDuplicateActionId(`${complaintId}:${primaryComplaintId}`);
+    try {
+      await api.post(`/complaints/${complaintId}/duplicate`, { primaryComplaintId });
+      toast.success('Complaint confirmed as duplicate');
+      await fetchPendingDuplicates();
+    } catch (err: any) {
+      toast.error(err.response?.data?.error?.message || 'Failed to confirm duplicate');
+    } finally {
+      setDuplicateActionId(null);
+    }
+  };
+
+  const handleDismissDuplicate = async (complaintId: string, candidateId: string) => {
+    if (!isAuthorizedAdmin) return;
+    setDuplicateActionId(`${complaintId}:${candidateId}`);
+    try {
+      await api.post(`/complaints/${complaintId}/duplicate/dismiss`, { candidateId });
+      toast.success('Duplicate suggestion dismissed');
+      await fetchPendingDuplicates();
+    } catch (err: any) {
+      toast.error(err.response?.data?.error?.message || 'Failed to dismiss duplicate');
+    } finally {
+      setDuplicateActionId(null);
+    }
+  };
 
   // Protected: Only Authority and Admin reach this component via ProtectedRoute
   useEffect(() => {
@@ -199,6 +269,174 @@ export function AuthorityDashboard() {
             </tbody>
           </table>
         </div>
+      )}
+
+      {isAuthorizedAdmin && (
+        <section style={{ marginTop: '28px' }}>
+          <div className="page-heading" style={{ marginBottom: '12px' }}>
+            <div>
+              <span className="eyebrow">DUPLICATE REVIEW</span>
+              <h2 style={{ margin: '4px 0 0' }}>Pending Duplicate Suggestions</h2>
+            </div>
+          </div>
+          {duplicatesLoading ? (
+            <Loader />
+          ) : !pendingDuplicates.length ? (
+            <EmptyState
+              title="No pending duplicate reviews"
+              text="All suspected duplicate complaints have been reviewed."
+            />
+          ) : (
+            <div style={{ display: 'grid', gap: '14px' }}>
+              {pendingDuplicates.map((entry) => {
+                const suspectedId = entry.complaintId || entry.id || entry._id;
+                const suggestions = entry.suggestions || entry.relatedComplaints || [];
+                return (
+                  <Card key={suspectedId}>
+                    <div style={{ marginBottom: '12px' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }}>
+                        <strong>
+                          Suspected Duplicate: #{entry.trackingNumber} — {entry.title}
+                        </strong>
+                        <StatusBadge status={entry.status} />
+                      </div>
+                      <div className="muted" style={{ fontSize: '13px', marginTop: '4px' }}>
+                        {entry.category}
+                        {entry.location?.address ? ` · ${entry.location.address}` : ''}
+                      </div>
+                    </div>
+                    <div style={{ display: 'grid', gap: '10px' }}>
+                      {suggestions.map((cand: any) => {
+                        const actionKey = `${suspectedId}:${cand.candidateId}`;
+                        const busyAction = duplicateActionId === actionKey;
+                        return (
+                          <div
+                            key={cand.candidateId}
+                            style={{
+                              padding: '12px',
+                              borderRadius: '10px',
+                              border: '1px solid var(--border)',
+                              background: '#f8fafc',
+                              display: 'flex',
+                              justifyContent: 'space-between',
+                              alignItems: 'center',
+                              gap: '12px',
+                              flexWrap: 'wrap',
+                            }}
+                          >
+                            <div>
+                              <div style={{ fontWeight: 600, fontSize: '14px' }}>
+                                Original: #{cand.trackingNumber} — {cand.title}
+                              </div>
+                              <div className="muted" style={{ fontSize: '12px', marginTop: '4px' }}>
+                                {cand.category}
+                                {cand.location?.address ? ` · ${cand.location.address}` : ''}
+                                {` · ${Math.round((cand.similarityScore || 0) * 100)}% similarity`}
+                                {typeof cand.distanceMeters === 'number'
+                                  ? ` · ${Math.round(cand.distanceMeters)}m away`
+                                  : ''}
+                              </div>
+                            </div>
+                            <div style={{ display: 'flex', gap: '8px' }}>
+                              <button
+                                type="button"
+                                className="btn btn-primary"
+                                disabled={busyAction}
+                                onClick={() => handleConfirmDuplicate(suspectedId, cand.candidateId)}
+                              >
+                                Confirm Duplicate
+                              </button>
+                              <button
+                                type="button"
+                                className="btn"
+                                disabled={busyAction}
+                                onClick={() => handleDismissDuplicate(suspectedId, cand.candidateId)}
+                              >
+                                Dismiss
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </Card>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
+
+      {isAuthorizedAdmin && (
+        <section style={{ marginTop: '28px' }}>
+          <div className="page-heading" style={{ marginBottom: '12px', flexWrap: 'wrap' }}>
+            <div>
+              <span className="eyebrow">CITIZEN FEEDBACK</span>
+              <h2 style={{ margin: '4px 0 0' }}>Resolution Ratings &amp; Feedback</h2>
+            </div>
+            <select
+              value={feedbackRatingFilter}
+              onChange={(e) => setFeedbackRatingFilter(e.target.value)}
+            >
+              <option value="">All Ratings</option>
+              {[5, 4, 3, 2, 1].map((r) => (
+                <option key={r} value={String(r)}>
+                  {r} {r === 1 ? 'Star' : 'Stars'}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {feedbackLoading ? (
+            <Loader />
+          ) : !feedbackData || feedbackData.totalCount === 0 ? (
+            <EmptyState
+              title="No citizen feedback yet"
+              text="Feedback submitted by citizens on resolved complaints will appear here."
+            />
+          ) : (
+            <div style={{ display: 'grid', gap: '14px' }}>
+              <Card>
+                <div style={{ display: 'flex', gap: '24px', flexWrap: 'wrap', alignItems: 'center' }}>
+                  <div>
+                    <div className="muted" style={{ fontSize: '12px' }}>Average Rating</div>
+                    <div style={{ fontSize: '24px', fontWeight: 700 }}>
+                      {feedbackData.averageRating} / 5
+                    </div>
+                  </div>
+                  <div>
+                    <div className="muted" style={{ fontSize: '12px' }}>Total Reviews</div>
+                    <div style={{ fontSize: '24px', fontWeight: 700 }}>{feedbackData.totalCount}</div>
+                  </div>
+                  <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+                    {[5, 4, 3, 2, 1].map((r) => (
+                      <span key={r} className="muted" style={{ fontSize: '13px' }}>
+                        {r}★: <strong>{feedbackData.ratingDistribution?.[r] ?? 0}</strong>
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              </Card>
+              {feedbackData.items.map((fb: any) => (
+                <Card key={fb._id}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }}>
+                    <strong>
+                      #{fb.complaintId?.trackingNumber || 'N/A'} — {fb.complaintId?.title || 'Complaint'}
+                    </strong>
+                    <span>
+                      <strong>{fb.rating} / 5</strong> · {String(fb.satisfaction).replaceAll('_', ' ')}
+                    </span>
+                  </div>
+                  {fb.comment && <p style={{ margin: '8px 0 4px' }}>{fb.comment}</p>}
+                  <div className="muted" style={{ fontSize: '12px' }}>
+                    {fb.departmentId?.name ? `${fb.departmentId.name} · ` : ''}
+                    Submitted {new Date(fb.createdAt).toLocaleString()}
+                  </div>
+                </Card>
+              ))}
+            </div>
+          )}
+        </section>
       )}
     </div>
   );

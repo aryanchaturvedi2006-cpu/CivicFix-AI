@@ -9,6 +9,10 @@ export interface ComplaintPriorityAssessment {
   estimatedAffected: number | null;
 }
 
+export function getPriorityLevel(score: number): ComplaintPriorityLevel {
+  return score >= 80 ? 'CRITICAL' : score >= 50 ? 'HIGH' : score >= 35 ? 'MEDIUM' : 'LOW';
+}
+
 export function getPriorityScoreRange(level: ComplaintPriorityLevel): [number, number] {
   switch (level) {
     case 'CRITICAL':
@@ -111,8 +115,7 @@ export function assessComplaintPriority(input: PriorityAssessmentInput): Complai
   }
   score = Math.min(100, score);
 
-  const level: ComplaintPriorityLevel =
-    score >= 80 ? 'CRITICAL' : score >= 50 ? 'HIGH' : score >= 35 ? 'MEDIUM' : 'LOW';
+  const level: ComplaintPriorityLevel = getPriorityLevel(score);
   const reasons = [
     `The ${severity.toLowerCase()} severity and ${category.replaceAll('_', ' ').toLowerCase()} category contribute to the base score of ${Math.round(baseScore)}; submission-time age and existing upvotes are included where applicable.`,
   ];

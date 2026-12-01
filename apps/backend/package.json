@@ -9,6 +9,7 @@
     "start": "node dist/server.js",
     "db:seed": "tsx src/scripts/seed.ts",
     "test": "vitest run",
+    "test:integration:serial": "vitest run tests/integration --fileParallelism=false",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
     "lint": "tsc --noEmit"
@@ -42,5 +43,10 @@
   },
   "engines": {
     "node": ">=20.0.0"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true,
+    "esbuild@0.21.5": true,
+    "bcrypt@5.1.1": true
   }
 }

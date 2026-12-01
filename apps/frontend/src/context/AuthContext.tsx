@@ -15,6 +15,7 @@ interface AuthState {
   user: User | null;
   loading: boolean;
   login: (email: string, password: string) => Promise<User>;
+  loginWithGoogle: (idToken: string) => Promise<User>;
   register: (payload: { email: string; password: string; fullName: string; phone?: string }) => Promise<User>;
   logout: () => Promise<void>;
 }
@@ -55,6 +56,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const { data } = await api.post('/auth/login', { email, password });
     return persist(data.data);
   };
+  const loginWithGoogle = async (idToken: string) => {
+    const { data } = await api.post('/auth/google', { idToken });
+    return persist(data.data);
+  };
   const register = async (payload: { email: string; password: string; fullName: string; phone?: string }) => {
     const { data } = await api.post('/auth/register', payload);
     return persist(data.data);
@@ -66,7 +71,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     ['civicfix_access', 'civicfix_refresh', 'civicfix_user'].forEach((key) => localStorage.removeItem(key));
   };
 
-  return <AuthContext.Provider value={{ user, loading, login, register, logout }}>{children}</AuthContext.Provider>;
+  return <AuthContext.Provider value={{ user, loading, login, loginWithGoogle, register, logout }}>{children}</AuthContext.Provider>;
 }
 
 export function useAuth() {

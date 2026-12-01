@@ -26,6 +26,7 @@ import { ComplaintStateMachine, SYSTEM_ROLE } from './state-machine.service.js';
 import { AIClient } from './ai-client.service.js';
 import {
   assessComplaintPriority,
+  getPriorityLevel,
   ComplaintPriorityAssessment,
   ComplaintPriorityLevel,
   getPriorityScoreRange,
@@ -412,14 +413,23 @@ export class ComplaintService {
       ? doc.upvoteCount
       : 0;
     const createdAt = doc.createdAt ? new Date(doc.createdAt) : new Date();
-    const priority = assessComplaintPriority({
+    const hasStoredPriorityScore = typeof doc.priorityScore === 'number' && Number.isFinite(doc.priorityScore);
+    const computedPriority = assessComplaintPriority({
       category,
       severity,
       title: doc.title,
       description: doc.description,
       upvotes: upvoteCount,
-      baseScore: ComplaintService.calculatePriorityScore(category, severity, upvoteCount, createdAt, createdAt),
+      baseScore: ComplaintService.calculatePriorityScore(category, severity, upvoteCount, createdAt),
     });
+    const priorityScore = hasStoredPriorityScore ? doc.priorityScore : computedPriority.score;
+    const priority = hasStoredPriorityScore
+      ? {
+          ...computedPriority,
+          score: priorityScore,
+          level: getPriorityLevel(priorityScore),
+        }
+      : computedPriority;
 
     return {
       id: complaintId,
@@ -450,7 +460,7 @@ export class ComplaintService {
           }
         : null,
       upvoteCount,
-      priorityScore: priority.score,
+      priorityScore,
       priority,
       slaDeadline: doc.slaDeadline ? new Date(doc.slaDeadline) : null,
       slaBreached: doc.slaBreached ?? false,

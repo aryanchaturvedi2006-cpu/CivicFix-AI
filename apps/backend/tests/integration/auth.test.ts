@@ -288,6 +288,7 @@ describe('Authentication Flow Integration Tests (Mongoose M2)', () => {
 
       const res = await request(app)
         .post('/api/v1/auth/refresh')
+        .set('X-Forwarded-For', '198.51.100.99')
         .send({ refreshToken: rawToken });
 
       expect(res.status).toBe(200);
@@ -420,6 +421,7 @@ describe('Authentication Flow Integration Tests (Mongoose M2)', () => {
 
       const res = await request(app)
         .post('/api/v1/auth/refresh')
+        .set('X-Forwarded-For', '198.51.100.99')
         .send({ refreshToken: rawToken });
 
       expect(res.status).toBe(401);

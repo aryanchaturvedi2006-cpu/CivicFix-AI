@@ -4,6 +4,7 @@ import { Role } from '../constants/roles.js';
 export interface IUser {
   email: string;
   phone?: string | null;
+  googleId?: string | null;
   passwordHash: string;
   fullName: string;
   role: Role;
@@ -34,6 +35,10 @@ const UserSchema = new Schema<IUser>(
       type: String,
       required: [true, 'Password hash is required'],
       select: false,
+    },
+    googleId: {
+      type: String,
+      default: null,
     },
     fullName: {
       type: String,
@@ -74,6 +79,15 @@ UserSchema.index(
   {
     unique: true,
     partialFilterExpression: { phone: { $type: 'string' } },
+  }
+);
+
+// Unique partial index on googleId: only enforces uniqueness when googleId is an actual string (excludes null/undefined)
+UserSchema.index(
+  { googleId: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { googleId: { $type: 'string' } },
   }
 );
 
