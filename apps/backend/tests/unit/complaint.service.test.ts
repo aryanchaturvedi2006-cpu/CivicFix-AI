@@ -22,6 +22,7 @@ import {
   ComplaintModel,
   UserModel,
   DepartmentModel,
+  UpvoteModel,
 } from '../../src/models/index.js';
 
 // Helper to create mock chainable Mongoose queries
@@ -58,6 +59,10 @@ vi.mock('../../src/models/index.js', async (importOriginal) => {
       findOneAndUpdate: vi.fn(),
       findByIdAndUpdate: vi.fn(),
     },
+    UpvoteModel: {
+      ...actual.UpvoteModel,
+      updateOne: vi.fn().mockResolvedValue({ matchedCount: 0, modifiedCount: 0, upsertedCount: 1 }),
+    },
     UserModel: {
       findById: vi.fn(),
       findOne: vi.fn(),
@@ -80,6 +85,61 @@ vi.mock('../../src/models/index.js', async (importOriginal) => {
       countDocuments: vi.fn(),
     },
   };
+});
+
+describe('ComplaintService.mapDocToResult citizen privacy', () => {
+  it('hides dismissed suggestions and review state only for citizen responses', () => {
+    const complaintId = new mongoose.Types.ObjectId();
+    const candidateIds = [new mongoose.Types.ObjectId(), new mongoose.Types.ObjectId(), new mongoose.Types.ObjectId()];
+    const doc = {
+      _id: complaintId,
+      citizenId: new mongoose.Types.ObjectId(),
+      title: 'Pothole on Main Road',
+      description: 'A deep pothole needs repair.',
+      category: ComplaintCategory.ROAD_DAMAGE,
+      severity: SeverityLevel.MEDIUM,
+      status: ComplaintStatus.SUBMITTED,
+      latitude: 12.9716,
+      longitude: 77.5946,
+      isDuplicate: false,
+      duplicateReviewStatus: 'PENDING_REVIEW',
+      createdAt: new Date(),
+      updatedAt: new Date(),
+      media: [],
+      statusHistory: [],
+      assignments: [],
+      ai: {
+        confidence: 0.9,
+        keywords: [],
+        duplicateScore: 0,
+        modelVersion: 'test',
+        isProcessed: true,
+        attemptedAt: new Date(),
+        candidateSimilarities: candidateIds.map((candidateId, index) => ({
+          candidateId,
+          similarityScore: 0.8,
+          lexicalScore: 0.8,
+          sharedKeywords: ['pothole'],
+          confidenceBand: 'HIGH' as const,
+          reviewStatus: ['PENDING', 'DISMISSED', 'CONFIRMED'][index] as 'PENDING' | 'DISMISSED' | 'CONFIRMED',
+        })),
+      },
+    };
+
+    const citizenResult = ComplaintService.mapDocToResult(doc, Role.CITIZEN);
+    expect(citizenResult.duplicateReviewStatus).toBeUndefined();
+    expect(citizenResult.ai?.candidateSimilarities).toHaveLength(2);
+    expect(citizenResult.ai?.candidateSimilarities?.map((candidate) => candidate.candidateId)).toEqual([
+      candidateIds[0].toString(),
+      candidateIds[2].toString(),
+    ]);
+    expect(citizenResult.ai?.candidateSimilarities?.every((candidate) => !('reviewStatus' in candidate))).toBe(true);
+
+    const internalResult = ComplaintService.mapDocToResult(doc, Role.AUTHORITY);
+    expect(internalResult.duplicateReviewStatus).toBe('PENDING_REVIEW');
+    expect(internalResult.ai?.candidateSimilarities).toHaveLength(3);
+    expect(internalResult.ai?.candidateSimilarities?.[1].reviewStatus).toBe('DISMISSED');
+  });
 });
 
 describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose M3)', () => {
@@ -111,6 +171,11 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
 
   beforeEach(() => {
     vi.restoreAllMocks();
+    vi.mocked(UpvoteModel.updateOne).mockReset().mockResolvedValue({
+      matchedCount: 0,
+      modifiedCount: 0,
+      upsertedCount: 1,
+    } as any);
 
     Object.defineProperty(mongoose.connection, 'readyState', {
       value: 1,
@@ -1786,6 +1851,7 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
         id: complaintId,
         trackingNumber: 'CF-20261124-TARGET12',
         status: ComplaintStatus.PENDING_REVIEW,
+        citizenId: new mongoose.Types.ObjectId(validCitizenObjectId),
         save: vi.fn(),
       };
 
@@ -1818,6 +1884,7 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
         .mockResolvedValueOnce(primaryComplaint as any)
         .mockResolvedValueOnce(targetComplaint as any);
       vi.mocked(ComplaintModel.findOneAndUpdate).mockResolvedValue(updatedComplaint as any);
+      vi.mocked(ComplaintModel.findByIdAndUpdate).mockResolvedValue(primaryComplaint as any);
 
       const service = new ComplaintService(mockStorage);
       const context = { actorId: '65f1b1b1b1b1b1b1b1b1b1b1', actorRole: Role.AUTHORITY };
@@ -1831,6 +1898,16 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
         { _id: complaintId, status: ComplaintStatus.PENDING_REVIEW, isDuplicate: false },
         expect.any(Object),
         expect.objectContaining({ returnDocument: 'after' })
+      );
+      expect(UpvoteModel.updateOne).toHaveBeenCalledWith(
+        { complaintId: primaryComplaint._id, citizenId: targetComplaint.citizenId },
+        { $setOnInsert: { complaintId: primaryComplaint._id, citizenId: targetComplaint.citizenId } },
+        expect.objectContaining({ upsert: true, session: mockSession })
+      );
+      expect(ComplaintModel.findByIdAndUpdate).toHaveBeenCalledWith(
+        primaryComplaint._id,
+        { $inc: { upvoteCount: 1, priorityScore: 1.5 } },
+        { session: mockSession }
       );
       expect(AuditService.log).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -1968,6 +2045,51 @@ describe('ComplaintService — Phase 2B.2b Core Submission Unit Tests (Mongoose 
         statusCode: 409,
         code: 'CONCURRENT_COMPLAINT_MODIFICATION',
       });
+      expect(UpvoteModel.updateOne).not.toHaveBeenCalled();
+    });
+
+    it('should abort and surface an upvote duplicate-key conflict instead of swallowing it', async () => {
+      const complaintId = validCitizenObjectId;
+      const primaryId = '65f1d1d1d1d1d1d1d1d1d1d1';
+      const primaryComplaint = {
+        _id: new mongoose.Types.ObjectId(primaryId),
+        trackingNumber: 'CF-20261124-PRIMARY1',
+        status: ComplaintStatus.SUBMITTED,
+        isDuplicate: false,
+      };
+      const targetComplaint = {
+        _id: new mongoose.Types.ObjectId(complaintId),
+        trackingNumber: 'CF-20261124-TARGET12',
+        status: ComplaintStatus.PENDING_REVIEW,
+        citizenId: new mongoose.Types.ObjectId(validCitizenObjectId),
+      };
+      const updatedComplaint = {
+        ...targetComplaint,
+        status: ComplaintStatus.REJECTED,
+        isDuplicate: true,
+        primaryComplaintId: primaryComplaint._id,
+      };
+
+      vi.mocked(ComplaintModel.findById)
+        .mockResolvedValueOnce(primaryComplaint as any)
+        .mockResolvedValueOnce(targetComplaint as any);
+      vi.mocked(ComplaintModel.findOneAndUpdate)
+        .mockResolvedValueOnce(primaryComplaint as any)
+        .mockResolvedValueOnce(updatedComplaint as any);
+      vi.mocked(UpvoteModel.updateOne).mockRejectedValueOnce(
+        Object.assign(new Error('E11000 duplicate key error'), { code: 11000 })
+      );
+
+      const service = new ComplaintService(mockStorage);
+      await expect(
+        service.markAsDuplicate(complaintId, primaryId, {
+          actorId: '65f1b1b1b1b1b1b1b1b1b1b1',
+          actorRole: Role.AUTHORITY,
+        })
+      ).rejects.toMatchObject({ statusCode: 409, code: 'CONCURRENT_UPVOTE' });
+
+      expect(mockSession.abortTransaction).toHaveBeenCalled();
+      expect(AuditService.log).not.toHaveBeenCalled();
     });
 
     it('should throw 409 ConflictError on primary concurrent modification or duplicate marking (CONCURRENT_PRIMARY_MODIFICATION)', async () => {

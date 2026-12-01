@@ -14,6 +14,8 @@ vi.mock('../../src/models/index.js', async (importOriginal) => {
     ComplaintModel: {
       find: vi.fn(),
       findById: vi.fn(),
+      findOneAndUpdate: vi.fn(),
+      updateOne: vi.fn(),
       countDocuments: vi.fn(),
     },
   };
@@ -335,7 +337,29 @@ describe('DuplicateDetectionService — Comprehensive 9-Scenario Unit Suite', ()
       save: vi.fn().mockResolvedValue(true),
     };
 
-    (ComplaintModel.findById as any).mockResolvedValueOnce(mockDoc);
+    const updatedDoc: any = {
+      ...mockDoc,
+      ai: {
+        candidateSimilarities: [
+          {
+            ...mockDoc.ai.candidateSimilarities[0],
+            reviewStatus: 'DISMISSED',
+          },
+        ],
+      },
+    };
+    const finalizedDoc: any = {
+      ...updatedDoc,
+      duplicateReviewStatus: 'DISMISSED',
+    };
+
+    (ComplaintModel.findById as any)
+      .mockResolvedValueOnce(mockDoc)
+      .mockResolvedValueOnce(updatedDoc)
+      .mockResolvedValueOnce(finalizedDoc);
+    (ComplaintModel.updateOne as any)
+      .mockResolvedValueOnce({ matchedCount: 1, modifiedCount: 1 })
+      .mockResolvedValueOnce({ matchedCount: 1, modifiedCount: 1 });
 
     const dismissed = await DuplicateDetectionService.dismissDuplicateSuggestions(
       complaintId.toString(),
@@ -345,9 +369,7 @@ describe('DuplicateDetectionService — Comprehensive 9-Scenario Unit Suite', ()
 
     expect(dismissed.isDuplicate).toBe(false);
     expect(dismissed.duplicateReviewStatus).toBe('DISMISSED');
-    expect(mockDoc.status).toBe(ComplaintStatus.SUBMITTED);
-    expect(mockDoc.ai.candidateSimilarities[0].reviewStatus).toBe('DISMISSED');
-    expect(mockDoc.save).toHaveBeenCalled();
+    expect(ComplaintModel.updateOne).toHaveBeenCalledTimes(2);
     expect(AuditService.log).toHaveBeenCalledWith(
       expect.objectContaining({
         action: 'DUPLICATE_SUGGESTION_DISMISSED',
@@ -421,5 +443,277 @@ describe('DuplicateDetectionService — Comprehensive 9-Scenario Unit Suite', ()
     expect(suggestion.description).toBeUndefined();
     expect(suggestion.location).toBeUndefined();
     expect(suggestion.address).toBeUndefined();
+  });
+
+  // Test 10: Citizen ownership enforcement & role authorization in getDuplicateDetailsForComplaint
+  it('10. denies access when a citizen requests duplicate details for another citizen complaint or when role is WORKER', async () => {
+    const complaintId = new mongoose.Types.ObjectId();
+    const ownerCitizenId = new mongoose.Types.ObjectId();
+    const otherCitizenId = new mongoose.Types.ObjectId();
+    const workerId = new mongoose.Types.ObjectId();
+
+    const complaintDoc = {
+      _id: complaintId,
+      trackingNumber: 'CF-20261201-OWN1',
+      citizenId: ownerCitizenId,
+      departmentId: new mongoose.Types.ObjectId(),
+      title: 'Pothole on Main Road',
+      category: ComplaintCategory.ROAD_DAMAGE,
+      status: ComplaintStatus.SUBMITTED,
+      latitude: baseLat,
+      longitude: baseLng,
+      isDuplicate: false,
+      duplicateReviewStatus: 'PENDING_REVIEW',
+      ai: { candidateSimilarities: [] },
+    };
+
+    (ComplaintModel.findById as any).mockReturnValueOnce({
+      lean: vi.fn().mockResolvedValue(complaintDoc),
+    });
+
+    await expect(
+      DuplicateDetectionService.getDuplicateDetailsForComplaint(complaintId.toString(), {
+        id: otherCitizenId.toString(),
+        role: Role.CITIZEN,
+      })
+    ).rejects.toMatchObject({ statusCode: 403, code: 'FORBIDDEN' });
+
+    (ComplaintModel.findById as any).mockReturnValueOnce({
+      lean: vi.fn().mockResolvedValue(complaintDoc),
+    });
+
+    await expect(
+      DuplicateDetectionService.getDuplicateDetailsForComplaint(complaintId.toString(), {
+        id: workerId.toString(),
+        role: Role.WORKER,
+      })
+    ).rejects.toMatchObject({ statusCode: 403, code: 'FORBIDDEN' });
+  });
+
+  // Test 11: Dismissed suggestion privacy regression in getDuplicateDetailsForComplaint
+  it('11. excludes dismissed duplicate suggestions from citizen-facing results', async () => {
+    const complaintId = new mongoose.Types.ObjectId();
+    const ownerCitizenId = new mongoose.Types.ObjectId();
+    const dismissedCandId = new mongoose.Types.ObjectId();
+    const pendingCandId = new mongoose.Types.ObjectId();
+
+    const complaintDoc = {
+      _id: complaintId,
+      trackingNumber: 'CF-20261201-PRIV1',
+      citizenId: ownerCitizenId,
+      title: 'Pothole on Cross Street',
+      category: ComplaintCategory.ROAD_DAMAGE,
+      status: ComplaintStatus.SUBMITTED,
+      latitude: baseLat,
+      longitude: baseLng,
+      isDuplicate: false,
+      duplicateReviewStatus: 'PENDING_REVIEW',
+      ai: {
+        candidateSimilarities: [
+          {
+            candidateId: dismissedCandId,
+            similarityScore: 0.85,
+            lexicalScore: 0.85,
+            sharedKeywords: ['pothole'],
+            confidenceBand: 'HIGH',
+            reviewStatus: 'DISMISSED',
+          },
+          {
+            candidateId: pendingCandId,
+            similarityScore: 0.72,
+            lexicalScore: 0.72,
+            sharedKeywords: ['street'],
+            confidenceBand: 'MEDIUM',
+            reviewStatus: 'PENDING',
+          },
+        ],
+      },
+    };
+
+    const dismissedDoc = {
+      _id: dismissedCandId,
+      trackingNumber: 'CF-20261201-DISM',
+      title: 'Dismissed candidate',
+      category: ComplaintCategory.ROAD_DAMAGE,
+      description: 'Private dismissed description',
+      status: ComplaintStatus.SUBMITTED,
+      latitude: baseLat,
+      longitude: baseLng,
+      address: 'Private dismissed address',
+      createdAt: new Date(),
+    };
+    const pendingDoc = {
+      _id: pendingCandId,
+      trackingNumber: 'CF-20261201-PEND',
+      title: 'Pending candidate',
+      category: ComplaintCategory.ROAD_DAMAGE,
+      description: 'Private pending description',
+      status: ComplaintStatus.SUBMITTED,
+      latitude: baseLat,
+      longitude: baseLng,
+      address: 'Private pending address',
+      createdAt: new Date(),
+    };
+
+    (ComplaintModel.findById as any).mockReturnValueOnce({
+      lean: vi.fn().mockResolvedValue(complaintDoc),
+    });
+    mockComplaintQuery([dismissedDoc, pendingDoc]);
+
+    const partialResult = await DuplicateDetectionService.getDuplicateDetailsForComplaint(
+      complaintId.toString(),
+      { id: ownerCitizenId.toString(), role: Role.CITIZEN }
+    );
+
+    expect(partialResult.hasDuplicateWarning).toBe(true);
+    expect(partialResult.suggestions).toHaveLength(1);
+    expect(partialResult.suggestions[0].complaintId).toBe(pendingCandId.toString());
+
+    // When overall status is DISMISSED, zero suggestions should be exposed to citizen
+    (ComplaintModel.findById as any).mockReturnValueOnce({
+      lean: vi.fn().mockResolvedValue({
+        ...complaintDoc,
+        duplicateReviewStatus: 'DISMISSED',
+        ai: {
+          candidateSimilarities: complaintDoc.ai.candidateSimilarities.map((c) => ({
+            ...c,
+            reviewStatus: 'DISMISSED',
+          })),
+        },
+      }),
+    });
+    mockComplaintQuery([dismissedDoc, pendingDoc]);
+
+    const fullyDismissedResult = await DuplicateDetectionService.getDuplicateDetailsForComplaint(
+      complaintId.toString(),
+      { id: ownerCitizenId.toString(), role: Role.CITIZEN }
+    );
+
+    expect(fullyDismissedResult.hasDuplicateWarning).toBe(false);
+    expect(fullyDismissedResult.suggestions).toEqual([]);
+  });
+
+  // Test 12: Dismiss validation & state guards
+  it('12. rejects unauthorized, empty-candidate, already-dismissed, and no-candidate dismissals', async () => {
+    const complaintId = new mongoose.Types.ObjectId();
+    const candId = new mongoose.Types.ObjectId();
+    const adminId = new mongoose.Types.ObjectId().toString();
+
+    await expect(
+      DuplicateDetectionService.dismissDuplicateSuggestions(
+        complaintId.toString(),
+        { candidateId: candId.toString() },
+        { id: new mongoose.Types.ObjectId().toString(), role: Role.CITIZEN }
+      )
+    ).rejects.toMatchObject({ statusCode: 403, code: 'FORBIDDEN' });
+
+    // Empty candidateId rejected
+    await expect(
+      DuplicateDetectionService.dismissDuplicateSuggestions(
+        complaintId.toString(),
+        { candidateId: '   ' },
+        { id: adminId, role: Role.ADMIN }
+      )
+    ).rejects.toMatchObject({ statusCode: 400, code: 'INVALID_CANDIDATE_ID' });
+
+    // Already dismissed candidate rejected with 409
+    (ComplaintModel.findById as any).mockResolvedValueOnce({
+      _id: complaintId,
+      isDuplicate: false,
+      duplicateReviewStatus: 'DISMISSED',
+      ai: { candidateSimilarities: [{ candidateId: candId, reviewStatus: 'DISMISSED' }] },
+      save: vi.fn(),
+    });
+    await expect(
+      DuplicateDetectionService.dismissDuplicateSuggestions(
+        complaintId.toString(),
+        { candidateId: candId.toString() },
+        { id: adminId, role: Role.ADMIN }
+      )
+    ).rejects.toMatchObject({ statusCode: 409, code: 'ALREADY_DISMISSED' });
+
+    // Missing candidates on bulk dismiss rejected with 400
+    (ComplaintModel.findById as any).mockResolvedValueOnce({
+      _id: complaintId,
+      isDuplicate: false,
+      duplicateReviewStatus: 'NONE',
+      ai: { candidateSimilarities: [] },
+      save: vi.fn(),
+    });
+    await expect(
+      DuplicateDetectionService.dismissDuplicateSuggestions(
+        complaintId.toString(),
+        {},
+        { id: adminId, role: Role.ADMIN }
+      )
+    ).rejects.toMatchObject({ statusCode: 400, code: 'NO_DUPLICATE_SUGGESTIONS' });
+  });
+
+  it('returns 409 when complaint or candidate is already confirmed as a duplicate', async () => {
+    const complaintId = new mongoose.Types.ObjectId();
+    const candId = new mongoose.Types.ObjectId();
+    const adminId = new mongoose.Types.ObjectId().toString();
+
+    (ComplaintModel.findById as any)
+      .mockResolvedValueOnce({
+        _id: complaintId,
+        isDuplicate: true,
+        duplicateReviewStatus: 'CONFIRMED_DUPLICATE',
+        ai: { candidateSimilarities: [{ candidateId: candId, reviewStatus: 'CONFIRMED' }] },
+      })
+      .mockResolvedValueOnce({
+        _id: complaintId,
+        isDuplicate: false,
+        duplicateReviewStatus: 'PENDING_REVIEW',
+        ai: { candidateSimilarities: [{ candidateId: candId, reviewStatus: 'CONFIRMED' }] },
+      });
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      await expect(
+        DuplicateDetectionService.dismissDuplicateSuggestions(
+          complaintId.toString(),
+          { candidateId: candId.toString() },
+          { id: adminId, role: Role.ADMIN }
+        )
+      ).rejects.toMatchObject({ statusCode: 409, code: 'ALREADY_CONFIRMED_DUPLICATE' });
+    }
+
+    expect(ComplaintModel.updateOne).not.toHaveBeenCalled();
+    expect(AuditService.log).not.toHaveBeenCalled();
+  });
+
+  // Test 13: Concurrent conflict resolution when the atomic update modifies no document
+  it('13. detects concurrent dismissal race when the atomic update modifies no document and skips audit log', async () => {
+    const complaintId = new mongoose.Types.ObjectId();
+    const candId = new mongoose.Types.ObjectId();
+    const adminId = new mongoose.Types.ObjectId().toString();
+
+    const initialDoc = {
+      _id: complaintId,
+      trackingNumber: 'CF-20261201-RACE',
+      isDuplicate: false,
+      duplicateReviewStatus: 'PENDING_REVIEW',
+      ai: { candidateSimilarities: [{ candidateId: candId, reviewStatus: 'PENDING' }] },
+    };
+    const concurrentlyDismissedDoc = {
+      ...initialDoc,
+      duplicateReviewStatus: 'DISMISSED',
+      ai: { candidateSimilarities: [{ candidateId: candId, reviewStatus: 'DISMISSED' }] },
+    };
+
+    (ComplaintModel.findById as any)
+      .mockResolvedValueOnce(initialDoc)
+      .mockResolvedValueOnce(concurrentlyDismissedDoc);
+    (ComplaintModel.updateOne as any).mockResolvedValueOnce({ matchedCount: 0, modifiedCount: 0 });
+
+    await expect(
+      DuplicateDetectionService.dismissDuplicateSuggestions(
+        complaintId.toString(),
+        { candidateId: candId.toString() },
+        { id: adminId, role: Role.ADMIN }
+      )
+    ).rejects.toMatchObject({ statusCode: 409, code: 'ALREADY_DISMISSED' });
+
+    expect(AuditService.log).not.toHaveBeenCalled();
   });
 });

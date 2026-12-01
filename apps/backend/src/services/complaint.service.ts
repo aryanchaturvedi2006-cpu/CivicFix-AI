@@ -333,7 +333,8 @@ export class ComplaintService {
   /**
    * Maps an internal Mongoose Complaint document to the standardized DTO response.
    */
-  public static mapDocToResult(doc: any): ComplaintSubmissionResult {
+  public static mapDocToResult(doc: any, viewerRole?: Role): ComplaintSubmissionResult {
+    const isCitizen = viewerRole === Role.CITIZEN;
     const complaintId = doc._id ? doc._id.toString() : (doc.id?.toString ? doc.id.toString() : String(doc.id));
     const citizenIdStr = doc.citizenId?._id
       ? doc.citizenId._id.toString()
@@ -400,7 +401,7 @@ export class ComplaintService {
       wardNumber: doc.wardNumber ?? null,
       isDuplicate: doc.isDuplicate ?? false,
       primaryComplaintId: doc.primaryComplaintId ? (doc.primaryComplaintId._id ? doc.primaryComplaintId._id.toString() : doc.primaryComplaintId.toString()) : null,
-      duplicateReviewStatus: doc.duplicateReviewStatus ?? 'NONE',
+      ...(!isCitizen ? { duplicateReviewStatus: doc.duplicateReviewStatus ?? 'NONE' } : {}),
       primaryComplaint: doc.primaryComplaintId && typeof doc.primaryComplaintId === 'object' && doc.primaryComplaintId.trackingNumber
         ? {
             id: doc.primaryComplaintId._id ? doc.primaryComplaintId._id.toString() : (doc.primaryComplaintId.id?.toString ? doc.primaryComplaintId.id.toString() : String(doc.primaryComplaintId.id)),
@@ -435,7 +436,9 @@ export class ComplaintService {
             processedAt: doc.ai.processedAt ? (doc.ai.processedAt instanceof Date ? doc.ai.processedAt : new Date(doc.ai.processedAt)) : null,
             error: doc.ai.error ?? null,
             candidateSimilarities: Array.isArray(doc.ai.candidateSimilarities)
-              ? doc.ai.candidateSimilarities.map((cs: any) => ({
+              ? doc.ai.candidateSimilarities
+                  .filter((cs: any) => !isCitizen || cs.reviewStatus !== 'DISMISSED')
+                  .map((cs: any) => ({
                   candidateId: cs.candidateId?._id
                     ? cs.candidateId._id.toString()
                     : (cs.candidateId?.toString ? cs.candidateId.toString() : String(cs.candidateId)),
@@ -446,7 +449,7 @@ export class ComplaintService {
                   confidenceBand: cs.confidenceBand || 'LOW',
                   ...(typeof cs.distanceMeters === 'number' ? { distanceMeters: cs.distanceMeters } : {}),
                   ...(typeof cs.combinedScore === 'number' ? { combinedScore: cs.combinedScore } : {}),
-                  ...(cs.reviewStatus ? { reviewStatus: cs.reviewStatus } : {}),
+                  ...(!isCitizen && cs.reviewStatus ? { reviewStatus: cs.reviewStatus } : {}),
                 }))
               : [],
           }
@@ -1261,7 +1264,8 @@ export class ComplaintService {
    * Retrieves a complaint by its human-readable tracking number.
    */
   public async getComplaintByTrackingNumber(
-    trackingNumber: string
+    trackingNumber: string,
+    viewerRole?: Role
   ): Promise<ComplaintSubmissionResult | null> {
     if (!trackingNumber || trackingNumber.trim() === '') {
       return null;
@@ -1275,13 +1279,13 @@ export class ComplaintService {
       return null;
     }
 
-    return ComplaintService.mapDocToResult(doc);
+    return ComplaintService.mapDocToResult(doc, viewerRole);
   }
 
   /**
    * Retrieves a complaint by its database ID.
    */
-  public async getComplaintById(id: string): Promise<ComplaintSubmissionResult | null> {
+  public async getComplaintById(id: string, viewerRole?: Role): Promise<ComplaintSubmissionResult | null> {
     if (!id || (typeof id === 'string' && id.trim() === '')) {
       return null;
     }
@@ -1293,7 +1297,7 @@ export class ComplaintService {
       return null;
     }
 
-    return ComplaintService.mapDocToResult(doc);
+    return ComplaintService.mapDocToResult(doc, viewerRole);
   }
 
   /**
@@ -1383,7 +1387,7 @@ export class ComplaintService {
     ]);
 
     return {
-      complaints: docs.map((d) => ComplaintService.mapDocToResult(d)),
+      complaints: docs.map((d) => ComplaintService.mapDocToResult(d, Role.CITIZEN)),
       total,
       page,
       limit,
@@ -2090,6 +2094,13 @@ export class ComplaintService {
         }
       }
 
+      if (complaint.isDuplicate) {
+        throw new ConflictError(
+          'Complaint has already been confirmed as a duplicate.',
+          'ALREADY_MARKED_DUPLICATE'
+        );
+      }
+
       const comment = `Marked as duplicate of complaint #${primary.trackingNumber}`;
 
       // Validate transition to REJECTED via state machine
@@ -2147,8 +2158,19 @@ export class ComplaintService {
         { returnDocument: 'after', ...sessionOpt }
       );
 
+      if (!updated) {
+        const exists = await ComplaintModel.findById(complaintId, null, sessionOpt);
+        if (!exists) {
+          throw new NotFoundError(`Complaint with ID '${complaintId}' not found`, 'COMPLAINT_NOT_FOUND');
+        }
+        throw new ConflictError(
+          'Complaint has been concurrently modified. Duplicate marking aborted.',
+          'CONCURRENT_COMPLAINT_MODIFICATION'
+        );
+      }
+
       // Mark matching candidate similarity entry as CONFIRMED if present
-      if (updated && Array.isArray(updated.ai?.candidateSimilarities)) {
+      if (Array.isArray(updated.ai?.candidateSimilarities)) {
         const matchedCand = updated.ai.candidateSimilarities.find(
           (cs: any) => cs.candidateId?.toString() === primary._id.toString()
         );
@@ -2162,35 +2184,29 @@ export class ComplaintService {
         }
       }
 
-      // Consistently register citizen upvote for primary complaint
-      try {
-        await UpvoteModel.create(
-          [
-            {
-              complaintId: primary._id,
-              citizenId: complaint.citizenId,
-            },
-          ],
-          sessionOpt
-        );
-        await ComplaintModel.findByIdAndUpdate(
+      // Register an upvote once; duplicate-key errors must escape so the transaction can abort.
+      const upvoteResult = await UpvoteModel.updateOne(
+        { complaintId: primary._id, citizenId: complaint.citizenId },
+        {
+          $setOnInsert: {
+            complaintId: primary._id,
+            citizenId: complaint.citizenId,
+          },
+        },
+        { upsert: true, ...sessionOpt }
+      );
+      if (upvoteResult.upsertedCount === 1) {
+        const primaryWithUpvote = await ComplaintModel.findByIdAndUpdate(
           primary._id,
           { $inc: { upvoteCount: 1, priorityScore: 1.5 } },
           sessionOpt
         );
-      } catch {
-        // If citizen already upvoted the primary complaint, maintain accurate count
-      }
-
-      if (!updated) {
-        const exists = await ComplaintModel.findById(complaintId, null, sessionOpt);
-        if (!exists) {
-          throw new NotFoundError(`Complaint with ID '${complaintId}' not found`, 'COMPLAINT_NOT_FOUND');
+        if (!primaryWithUpvote) {
+          throw new ConflictError(
+            'Primary complaint changed while registering the duplicate upvote.',
+            'PRIMARY_UPVOTE_UPDATE_FAILED'
+          );
         }
-        throw new ConflictError(
-          'Complaint has been concurrently modified. Duplicate marking aborted.',
-          'CONCURRENT_COMPLAINT_MODIFICATION'
-        );
       }
 
       if (session) {
@@ -2225,6 +2241,12 @@ export class ComplaintService {
         throw new ConflictError(
           'Concurrent modification detected on complaint. Please retry.',
           'CONCURRENT_PRIMARY_MODIFICATION'
+        );
+      }
+      if ((error as any)?.code === 11000) {
+        throw new ConflictError(
+          'A concurrent operation already registered this upvote. Please retry.',
+          'CONCURRENT_UPVOTE'
         );
       }
       if (error instanceof AppError) {

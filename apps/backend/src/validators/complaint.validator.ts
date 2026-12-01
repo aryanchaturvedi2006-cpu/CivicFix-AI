@@ -416,7 +416,7 @@ export const dismissDuplicateSchema = {
       .string()
       .trim()
       .optional()
-      .refine((val) => !val || mongoose.Types.ObjectId.isValid(val), {
+      .refine((val) => val === undefined || mongoose.Types.ObjectId.isValid(val), {
         message: 'Invalid candidateId format',
       }),
     reason: z
