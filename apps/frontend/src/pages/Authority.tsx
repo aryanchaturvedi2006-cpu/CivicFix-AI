@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom';
 import toast from 'react-hot-toast';
 import { ExternalLink, Search, SlidersHorizontal, MapPin, Clock } from 'lucide-react';
 import { api } from '../lib/api';
-import { Card, EmptyState, Loader, StatusBadge, HAWA_MAHAL_HERO_URL, useIndiaTimeGreeting } from '../components/UI';
+import { Card, EmptyState, Loader, PriorityBadge, StatusBadge, HAWA_MAHAL_HERO_URL, useIndiaTimeGreeting } from '../components/UI';
 import { useAuth } from '../context/AuthContext';
 import { ResponsiveContainer, PieChart, Pie, Cell, BarChart, Bar, XAxis, YAxis, Tooltip, LineChart, Line } from 'recharts';
 import { CivicMap, JAIPUR_COORDINATES } from '../components/CivicMap';
@@ -20,13 +20,24 @@ export function AuthorityDashboard() {
   const [search, setSearch] = useState('');
   const [status, setStatus] = useState('');
   const [category, setCategory] = useState('');
+  const [priority, setPriority] = useState('');
+  const [sort, setSort] = useState('newest');
   const [overview, setOverview] = useState<any>(null);
 
   // Protected: Only Authority and Admin reach this component via ProtectedRoute
   useEffect(() => {
     setLoading(true);
     Promise.all([
-      api.get('/complaints', { params: { search, status: status || undefined, category: category || undefined, limit: 50 } }),
+      api.get('/complaints', {
+        params: {
+          search,
+          status: status || undefined,
+          category: category || undefined,
+          priority: priority || undefined,
+          sort,
+          limit: 50,
+        },
+      }),
       api.get('/analytics/overview'),
     ])
       .then(([c, o]) => {
@@ -41,7 +52,7 @@ export function AuthorityDashboard() {
         }
       })
       .finally(() => setLoading(false));
-  }, [search, status, category]);
+  }, [search, status, category, priority, sort]);
 
   return (
     <div className="container">
@@ -138,6 +149,16 @@ export function AuthorityDashboard() {
             <option key={v} value={v}>{v.replaceAll('_', ' ')}</option>
           ))}
         </select>
+        <select value={priority} onChange={(e) => setPriority(e.target.value)} aria-label="Filter by priority">
+          <option value="">All priorities</option>
+          {['CRITICAL', 'HIGH', 'MEDIUM', 'LOW'].map((v) => (
+            <option key={v} value={v}>{v}</option>
+          ))}
+        </select>
+        <select value={sort} onChange={(e) => setSort(e.target.value)} aria-label="Sort complaints">
+          <option value="newest">Newest first</option>
+          <option value="priority">Highest priority first</option>
+        </select>
       </Card>
 
       {loading ? (
@@ -163,7 +184,10 @@ export function AuthorityDashboard() {
                   <td><b>{item.trackingNumber}</b></td>
                   <td>{item.title}</td>
                   <td>{item.wardNumber || 'Not assigned'}</td>
-                  <td><b>{item.priorityScore ?? '—'}</b></td>
+                  <td>
+                    <PriorityBadge priority={item.priority} />
+                    {item.priority?.reasons?.[0] && <small className="priority-summary">{item.priority.reasons[0]}</small>}
+                  </td>
                   <td><StatusBadge status={item.status} /></td>
                   <td>
                     <Link className="row-link" to={`/complaints/${item.id}`} aria-label="View complaint details">

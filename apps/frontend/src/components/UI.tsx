@@ -18,6 +18,27 @@ export function StatusBadge({ status }: { status: string }) {
   return <span className={`badge badge-${tone}`}>{status?.replaceAll('_', ' ')}</span>;
 }
 
+export function PriorityBadge({
+  priority,
+}: {
+  priority?: { level?: string; score?: number } | null;
+}) {
+  const validLevels = ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW'];
+  const level = validLevels.includes(priority?.level || '') ? priority?.level : null;
+  const score = typeof priority?.score === 'number' && Number.isFinite(priority.score)
+    ? priority.score
+    : null;
+
+  return (
+    <span
+      className={`priority-badge ${level ? `priority-${level.toLowerCase()}` : 'priority-unassessed'}`}
+      aria-label={level ? `${level} priority${score === null ? '' : `, score ${score} out of 100`}` : 'Priority not assessed'}
+    >
+      {level || 'UNASSESSED'}{score === null ? '' : ` · ${score}/100`}
+    </span>
+  );
+}
+
 export function Loader({ label = 'Loading...' }: { label?: string }) {
   return <div className="loader"><LoaderCircle className="spin" size={22} /> {label}</div>;
 }

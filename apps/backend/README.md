@@ -19,7 +19,11 @@ Production-grade RESTful API service for the CivicFix AI Smart Civic Complaint P
   * `GET /api/v1/departments/:id` — Detailed department view with SLA configurations.
   * `GET /api/v1/departments/:id/workers` — Active field workers assigned to specific departments for task dispatching.
 * **Admin Global Complaint Overview**:
-  * `GET /api/v1/complaints` — Global query endpoint with advanced filtering by department, status, priority, category, date boundaries, and full-text search.
+  * `GET /api/v1/complaints` — Global query endpoint with advanced filtering by department, status, priority, category, date boundaries, and full-text search. Supports `priority=CRITICAL|HIGH|MEDIUM|LOW` and `sort=priority|newest`.
+* **AI Complaint Priority**:
+  * Complaint submission and retrieval responses include `priority: { level, score, reasons, estimatedAffected }` and the existing numeric `priorityScore` field.
+  * The score combines the existing category/severity/upvote/age score with detected public-safety hazards, urgency language, and a text-derived affected-population estimate. Strong safety hazards are raised to at least HIGH; high/critical severity combined with a safety signal is CRITICAL. Score bands are CRITICAL (80–100), HIGH (50–79), MEDIUM (35–49), and LOW (0–34).
+  * Priority is computed from existing complaint fields and stored in the existing `priorityScore` field; no database schema migration is required.
 * **Validation**: Strict schema validation via Zod on request body, query parameters, and route params.
 * **Security & Hardening**: Helmet HTTP headers, CORS whitelisting, rate limiting (global, auth endpoints, and complaint intake with IP + citizen ID tracking), bcrypt password hashing.
 * **Centralized Error Handling**: Exception middleware mapping domain and database errors (e.g. Mongoose validation, CastError, MongoDB duplicate key error 11000) to standard RFC-aligned error envelopes.

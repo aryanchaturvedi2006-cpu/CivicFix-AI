@@ -335,7 +335,10 @@ export function SubmitPage() {
 
       const { data } = await api.post('/complaints', form);
       const trackingNumber = data.data?.trackingNumber;
-      toast.success(`Complaint #${trackingNumber} created successfully`);
+      const priority = data.data?.priority;
+      toast.success(
+        `Complaint #${trackingNumber} created successfully${priority?.level ? ` · ${priority.level} priority (${priority.score}/100)` : ''}`
+      );
       navigate(`/complaints/${data.data.id || data.data._id}`);
     } catch (error: any) {
       toast.error(error.response?.data?.error?.message || 'Could not submit complaint');

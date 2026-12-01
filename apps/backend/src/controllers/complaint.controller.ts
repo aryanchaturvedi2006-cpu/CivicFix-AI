@@ -247,6 +247,8 @@ export class ComplaintController {
       const status = req.query.status as ComplaintStatus | undefined;
       const category = req.query.category as ComplaintCategory | undefined;
       const severity = req.query.severity as SeverityLevel | undefined;
+      const priority = req.query.priority as ComplaintFilterOptions['priority'];
+      const sort = req.query.sort as ComplaintFilterOptions['sort'];
       const from = req.query.from ? String(req.query.from) : undefined;
       const to = req.query.to ? String(req.query.to) : undefined;
       const search = req.query.search ? String(req.query.search) : undefined;
@@ -259,6 +261,8 @@ export class ComplaintController {
         status,
         ...(category ? { category } : {}),
         ...(severity ? { severity } : {}),
+        ...(priority ? { priority } : {}),
+        ...(sort ? { sort } : {}),
         ...(from ? { from } : {}),
         ...(to ? { to } : {}),
         ...(search ? { search } : {}),
@@ -305,6 +309,8 @@ export class ComplaintController {
       const status = req.query.status as ComplaintStatus | undefined;
       const category = req.query.category as ComplaintCategory | undefined;
       const severity = req.query.severity as SeverityLevel | undefined;
+      const priority = req.query.priority as ComplaintFilterOptions['priority'];
+      const sort = req.query.sort as ComplaintFilterOptions['sort'];
       const from = req.query.from ? String(req.query.from) : undefined;
       const to = req.query.to ? String(req.query.to) : undefined;
       const search = req.query.search ? String(req.query.search) : undefined;
@@ -315,6 +321,8 @@ export class ComplaintController {
         status,
         ...(category ? { category } : {}),
         ...(severity ? { severity } : {}),
+        ...(priority ? { priority } : {}),
+        ...(sort ? { sort } : {}),
         ...(from ? { from } : {}),
         ...(to ? { to } : {}),
         ...(search ? { search } : {}),
@@ -371,6 +379,8 @@ export class ComplaintController {
       const status = req.query.status as ComplaintStatus | undefined;
       const category = req.query.category as ComplaintCategory | undefined;
       const severity = req.query.severity as SeverityLevel | undefined;
+      const priority = req.query.priority as ComplaintFilterOptions['priority'];
+      const sort = req.query.sort as ComplaintFilterOptions['sort'];
       const from = req.query.from ? String(req.query.from) : undefined;
       const to = req.query.to ? String(req.query.to) : undefined;
       const search = req.query.search ? String(req.query.search) : undefined;
@@ -381,6 +391,8 @@ export class ComplaintController {
         status,
         ...(category ? { category } : {}),
         ...(severity ? { severity } : {}),
+        ...(priority ? { priority } : {}),
+        ...(sort ? { sort } : {}),
         ...(from ? { from } : {}),
         ...(to ? { to } : {}),
         ...(search ? { search } : {}),

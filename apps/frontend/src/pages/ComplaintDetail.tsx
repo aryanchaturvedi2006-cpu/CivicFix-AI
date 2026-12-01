@@ -3,7 +3,7 @@ import { useParams, Link } from 'react-router-dom';
 import toast from 'react-hot-toast';
 import { MapPin, ThumbsUp, Camera } from 'lucide-react';
 import { api } from '../lib/api';
-import { Card, Loader, MediaImage, StatusBadge } from '../components/UI';
+import { Card, Loader, MediaImage, PriorityBadge, StatusBadge } from '../components/UI';
 import { useAuth } from '../context/AuthContext';
 import { useLanguage } from '../context/LanguageContext';
 import { CivicMap } from '../components/CivicMap';
@@ -119,6 +119,7 @@ export default function ComplaintDetail() {
             <StatusBadge status={item.status} />
             <span>{item.category?.replaceAll('_', ' ')}</span>
             <span>{t.severityLabel}: {item.severity}</span>
+            <PriorityBadge priority={item.priority} />
             {item.wardNumber && <span>{t.ward}: {item.wardNumber}</span>}
           </div>
         </div>
@@ -139,6 +140,22 @@ export default function ComplaintDetail() {
         <Card>
           <h2>{t.complaintDetails}</h2>
           <p style={{ fontSize: '15px', lineHeight: '1.5' }}>{item.description}</p>
+          {item.priority && (
+            <div className="priority-assessment" aria-label="Complaint priority assessment">
+              <div>
+                <PriorityBadge priority={item.priority} />
+                <span>AI priority score: <b>{item.priority.score}/100</b></span>
+                {item.priority.estimatedAffected !== null && (
+                  <span>Estimated impact: about {item.priority.estimatedAffected} people or entities</span>
+                )}
+              </div>
+              <ul>
+                {(item.priority.reasons || []).map((reason: string, index: number) => (
+                  <li key={`${index}-${reason}`}>{reason}</li>
+                ))}
+              </ul>
+            </div>
+          )}
           <div className="location-line" style={{ marginTop: '12px' }}>
             <MapPin size={17} />
             <span>{item.address || `${item.latitude}, ${item.longitude}`}</span>
