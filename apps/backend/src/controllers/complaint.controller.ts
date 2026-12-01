@@ -1,6 +1,8 @@
 import { Request, Response, NextFunction } from 'express';
 import mongoose from 'mongoose';
 import { ComplaintService, ComplaintFilterOptions } from '../services/complaint.service.js';
+import { DuplicateDetectionService } from '../services/duplicate-detection.service.js';
+import { env } from '../config/env.js';
 import { sendCreated, sendSuccess } from '../utils/response.util.js';
 import { UnauthorizedError, ForbiddenError, NotFoundError, ValidationError } from '../utils/errors.js';
 import { Role } from '../constants/roles.js';
@@ -53,7 +55,7 @@ export class ComplaintController {
         files,
         ipAddress,
         userAgent,
-        autoDetectDuplicates: true,
+        autoDetectDuplicates: env.AUTO_MARK_DUPLICATES,
       });
 
       sendCreated(res, result);
@@ -701,6 +703,144 @@ export class ComplaintController {
 
       const service = getComplaintService();
       const result = await service.upvoteComplaint(id, req.user.id);
+
+      sendSuccess(res, result);
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /**
+   * POST /api/v1/complaints/check-duplicates
+   * Pre-submission advisory duplicate check for citizens.
+   * Never blocks submission and never exposes another citizen's PII.
+   */
+  public static async checkDuplicates(
+    req: Request,
+    res: Response,
+    next: NextFunction
+  ): Promise<void> {
+    try {
+      if (!req.user || !req.user.id) {
+        throw new UnauthorizedError('Authentication required.');
+      }
+
+      const { title, description, category, latitude, longitude, radiusMeters, similarityThreshold } = req.body;
+      const result = await DuplicateDetectionService.detectDuplicates(
+        {
+          title,
+          description,
+          category,
+          latitude: latitude ?? null,
+          longitude: longitude ?? null,
+        },
+        {
+          radiusMeters,
+          similarityThreshold,
+        }
+      );
+
+      sendSuccess(res, {
+        locationAvailable: result.locationAvailable,
+        hasPotentialDuplicates: result.hasPotentialDuplicates,
+        warningMessage: result.warningMessage,
+        thresholds: result.thresholds,
+        suggestions: result.citizenSuggestions,
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /**
+   * GET /api/v1/complaints/duplicates/pending
+   * Lists complaints with pending duplicate suggestions for Admin / Authority review.
+   */
+  public static async listPendingDuplicates(
+    req: Request,
+    res: Response,
+    next: NextFunction
+  ): Promise<void> {
+    try {
+      if (!req.user || !req.user.id) {
+        throw new UnauthorizedError('Authentication required.');
+      }
+
+      const page = req.query.page ? Number(req.query.page) : 1;
+      const limit = req.query.limit ? Number(req.query.limit) : 20;
+
+      const result = await DuplicateDetectionService.listPendingDuplicateReviews(
+        { role: req.user.role, departmentId: req.user.departmentId },
+        { page, limit }
+      );
+
+      sendSuccess(res, result);
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /**
+   * GET /api/v1/complaints/:id/duplicates
+   * Returns duplicate suggestions for a specific complaint.
+   * Citizens see privacy-filtered summaries on their own complaint; Admins/Authorities see full inspection details.
+   */
+  public static async getComplaintDuplicates(
+    req: Request,
+    res: Response,
+    next: NextFunction
+  ): Promise<void> {
+    try {
+      if (!req.user || !req.user.id) {
+        throw new UnauthorizedError('Authentication required.');
+      }
+
+      const { id } = req.params;
+      if (!mongoose.Types.ObjectId.isValid(id)) {
+        throw new ValidationError('Invalid complaint ID format', 'INVALID_COMPLAINT_ID');
+      }
+
+      const result = await DuplicateDetectionService.getDuplicateDetailsForComplaint(id, {
+        id: req.user.id,
+        role: req.user.role,
+        departmentId: req.user.departmentId,
+      });
+
+      sendSuccess(res, result);
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /**
+   * POST /api/v1/complaints/:id/duplicate/dismiss
+   * Allows Admin or Authority to reject/dismiss duplicate suggestions without closing or deleting the complaint.
+   */
+  public static async dismissDuplicateSuggestions(
+    req: Request,
+    res: Response,
+    next: NextFunction
+  ): Promise<void> {
+    try {
+      if (!req.user || !req.user.id) {
+        throw new UnauthorizedError('Authentication required.');
+      }
+
+      const { id } = req.params;
+      if (!mongoose.Types.ObjectId.isValid(id)) {
+        throw new ValidationError('Invalid complaint ID format', 'INVALID_COMPLAINT_ID');
+      }
+
+      const { candidateId, reason } = req.body || {};
+      const result = await DuplicateDetectionService.dismissDuplicateSuggestions(
+        id,
+        { candidateId, reason },
+        {
+          id: req.user.id,
+          role: req.user.role,
+          departmentId: req.user.departmentId,
+        }
+      );
 
       sendSuccess(res, result);
     } catch (error) {

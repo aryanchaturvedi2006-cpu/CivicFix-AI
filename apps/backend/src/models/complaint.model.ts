@@ -41,6 +41,9 @@ export interface IGeoJSONPoint {
   coordinates: [number, number]; // [longitude, latitude]
 }
 
+export type DuplicateCandidateReviewStatus = 'PENDING' | 'CONFIRMED' | 'DISMISSED';
+export type DuplicateReviewStatus = 'NONE' | 'PENDING_REVIEW' | 'CONFIRMED_DUPLICATE' | 'DISMISSED';
+
 export interface IAICandidateSimilarity {
   candidateId: mongoose.Types.ObjectId;
   similarityScore: number;
@@ -48,6 +51,12 @@ export interface IAICandidateSimilarity {
   lexicalScore: number;
   sharedKeywords: string[];
   confidenceBand: 'LOW' | 'MEDIUM' | 'HIGH';
+  distanceMeters?: number | null;
+  combinedScore?: number | null;
+  reviewStatus?: DuplicateCandidateReviewStatus;
+  reviewedById?: mongoose.Types.ObjectId | null;
+  reviewedAt?: Date | null;
+  reviewNotes?: string | null;
 }
 
 export interface IAIMetadata {
@@ -88,6 +97,10 @@ export interface IComplaint {
   // Duplicate Tracking
   isDuplicate: boolean;
   primaryComplaintId?: mongoose.Types.ObjectId | null;
+  duplicateReviewStatus?: DuplicateReviewStatus;
+  duplicateReviewedById?: mongoose.Types.ObjectId | null;
+  duplicateReviewedAt?: Date | null;
+  duplicateReviewNotes?: string | null;
 
   // Citizen Upvotes
   upvoteCount: number;
@@ -286,6 +299,40 @@ const AICandidateSimilaritySubSchema = new Schema<IAICandidateSimilarity>(
       },
       default: 'LOW',
     },
+    distanceMeters: {
+      type: Number,
+      min: [0, 'Distance cannot be negative'],
+      default: null,
+    },
+    combinedScore: {
+      type: Number,
+      min: [0, 'Combined score must be between 0 and 1'],
+      max: [1, 'Combined score must be between 0 and 1'],
+      default: null,
+    },
+    reviewStatus: {
+      type: String,
+      enum: {
+        values: ['PENDING', 'CONFIRMED', 'DISMISSED'],
+        message: 'Invalid candidate review status: {VALUE}',
+      },
+      default: 'PENDING',
+    },
+    reviewedById: {
+      type: Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
+    },
+    reviewedAt: {
+      type: Date,
+      default: null,
+    },
+    reviewNotes: {
+      type: String,
+      default: null,
+      trim: true,
+      maxlength: [500, 'Review notes cannot exceed 500 characters'],
+    },
   },
   { _id: false }
 );
@@ -473,6 +520,30 @@ const ComplaintSchema = new Schema<IComplaint>(
       type: Schema.Types.ObjectId,
       ref: 'Complaint',
       default: null,
+    },
+    duplicateReviewStatus: {
+      type: String,
+      enum: {
+        values: ['NONE', 'PENDING_REVIEW', 'CONFIRMED_DUPLICATE', 'DISMISSED'],
+        message: 'Invalid duplicate review status: {VALUE}',
+      },
+      default: 'NONE',
+      index: true,
+    },
+    duplicateReviewedById: {
+      type: Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
+    },
+    duplicateReviewedAt: {
+      type: Date,
+      default: null,
+    },
+    duplicateReviewNotes: {
+      type: String,
+      default: null,
+      trim: true,
+      maxlength: [1000, 'Duplicate review notes cannot exceed 1000 characters'],
     },
 
     // Citizen Upvotes

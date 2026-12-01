@@ -17,6 +17,10 @@ import {
   markDuplicateSchema,
   uploadResolutionProofSchema,
   upvoteComplaintSchema,
+  checkDuplicatesSchema,
+  listPendingDuplicatesSchema,
+  getComplaintDuplicatesSchema,
+  dismissDuplicateSchema,
 } from '../validators/complaint.validator.js';
 import { Role } from '../constants/roles.js';
 
@@ -95,6 +99,34 @@ router.get(
 );
 
 /**
+ * 4b. POST /api/v1/complaints/check-duplicates
+ * Pre-submission advisory duplicate check for citizens.
+ * Placed before dynamic /:id to prevent routing conflict.
+ */
+router.post(
+  '/check-duplicates',
+  authenticate,
+  requireActiveUser,
+  authorize([Role.CITIZEN]),
+  validate(checkDuplicatesSchema),
+  ComplaintController.checkDuplicates
+);
+
+/**
+ * 4c. GET /api/v1/complaints/duplicates/pending
+ * Lists complaints with pending duplicate suggestions for Admin / Authority review.
+ * Placed before dynamic /:id to prevent routing conflict.
+ */
+router.get(
+  '/duplicates/pending',
+  authenticate,
+  requireActiveUser,
+  authorize([Role.AUTHORITY, Role.ADMIN]),
+  validate(listPendingDuplicatesSchema),
+  ComplaintController.listPendingDuplicates
+);
+
+/**
  * 5. GET /api/v1/complaints/:id
  * Retrieves a complaint by database ID with RBAC and ownership enforcement.
  */
@@ -146,6 +178,34 @@ router.post(
   authorize([Role.AUTHORITY, Role.ADMIN]),
   validate(markDuplicateSchema),
   ComplaintController.markAsDuplicate
+);
+
+/**
+ * 8b. GET /api/v1/complaints/:id/duplicates
+ * Inspects suspected duplicate complaints for a complaint.
+ * Citizens see privacy-safe summaries on their own complaint; Admins/Authorities see full details.
+ */
+router.get(
+  '/:id/duplicates',
+  authenticate,
+  requireActiveUser,
+  authorize([Role.CITIZEN, Role.AUTHORITY, Role.ADMIN]),
+  validate(getComplaintDuplicatesSchema),
+  ComplaintController.getComplaintDuplicates
+);
+
+/**
+ * 8c. POST /api/v1/complaints/:id/duplicate/dismiss
+ * Rejects/dismisses duplicate suggestion(s) on a complaint without closing or deleting it.
+ * Restricted to authorities and admins.
+ */
+router.post(
+  '/:id/duplicate/dismiss',
+  authenticate,
+  requireActiveUser,
+  authorize([Role.AUTHORITY, Role.ADMIN]),
+  validate(dismissDuplicateSchema),
+  ComplaintController.dismissDuplicateSuggestions
 );
 
 /**

@@ -338,3 +338,92 @@ export const upvoteComplaintSchema = {
       }),
   }),
 };
+
+/**
+ * Validation schema for POST /api/v1/complaints/check-duplicates
+ * Allows optional coordinates so missing-coordinate checks degrade gracefully.
+ */
+export const checkDuplicatesSchema = {
+  body: z.object({
+    title: z
+      .string({ required_error: 'Title is required' })
+      .trim()
+      .min(5, 'Title must be at least 5 characters long')
+      .max(100, 'Title cannot exceed 100 characters'),
+    description: z
+      .string({ required_error: 'Description is required' })
+      .trim()
+      .min(10, 'Description must be at least 10 characters long')
+      .max(2000, 'Description cannot exceed 2000 characters'),
+    category: z.nativeEnum(ComplaintCategory, {
+      errorMap: () => ({ message: 'Invalid complaint category' }),
+    }),
+    latitude: z.coerce
+      .number()
+      .min(-90, 'Latitude must be between -90 and 90')
+      .max(90, 'Latitude must be between -90 and 90')
+      .nullable()
+      .optional(),
+    longitude: z.coerce
+      .number()
+      .min(-180, 'Longitude must be between -180 and 180')
+      .max(180, 'Longitude must be between -180 and 180')
+      .nullable()
+      .optional(),
+    radiusMeters: z.coerce.number().positive().max(5000).optional(),
+    similarityThreshold: z.coerce.number().min(0).max(1).optional(),
+  }),
+};
+
+/**
+ * Validation schema for GET /api/v1/complaints/duplicates/pending
+ */
+export const listPendingDuplicatesSchema = {
+  query: z.object({
+    page: z.coerce.number().int().min(1).optional(),
+    limit: z.coerce.number().int().min(1).max(50).optional(),
+  }),
+};
+
+/**
+ * Validation schema for GET /api/v1/complaints/:id/duplicates
+ */
+export const getComplaintDuplicatesSchema = {
+  params: z.object({
+    id: z
+      .string({ required_error: 'Complaint ID is required' })
+      .trim()
+      .refine((val) => mongoose.Types.ObjectId.isValid(val), {
+        message: 'Invalid complaint ID format',
+      }),
+  }),
+};
+
+/**
+ * Validation schema for POST /api/v1/complaints/:id/duplicate/dismiss
+ */
+export const dismissDuplicateSchema = {
+  params: z.object({
+    id: z
+      .string({ required_error: 'Complaint ID is required' })
+      .trim()
+      .refine((val) => mongoose.Types.ObjectId.isValid(val), {
+        message: 'Invalid complaint ID format',
+      }),
+  }),
+  body: z.object({
+    candidateId: z
+      .string()
+      .trim()
+      .optional()
+      .refine((val) => !val || mongoose.Types.ObjectId.isValid(val), {
+        message: 'Invalid candidateId format',
+      }),
+    reason: z
+      .string()
+      .trim()
+      .max(1000, 'Reason cannot exceed 1000 characters')
+      .optional()
+      .transform((val) => (val && val.length > 0 ? val : undefined)),
+  }),
+};
