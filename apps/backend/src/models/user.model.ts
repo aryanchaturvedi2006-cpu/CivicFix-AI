@@ -38,8 +38,6 @@ const UserSchema = new Schema<IUser>(
     },
     googleId: {
       type: String,
-      unique: true,
-      sparse: true,
       default: null,
     },
     fullName: {
@@ -81,6 +79,15 @@ UserSchema.index(
   {
     unique: true,
     partialFilterExpression: { phone: { $type: 'string' } },
+  }
+);
+
+// Unique partial index on googleId: only enforces uniqueness when googleId is an actual string (excludes null/undefined)
+UserSchema.index(
+  { googleId: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { googleId: { $type: 'string' } },
   }
 );
 

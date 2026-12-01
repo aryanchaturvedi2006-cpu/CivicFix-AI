@@ -9,6 +9,7 @@
     "start": "node dist/server.js",
     "db:seed": "tsx src/scripts/seed.ts",
     "test": "vitest run",
+    "test:integration:serial": "vitest run tests/integration --fileParallelism=false",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
     "lint": "tsc --noEmit"
