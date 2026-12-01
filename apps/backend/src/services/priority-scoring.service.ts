@@ -114,7 +114,7 @@ export function assessComplaintPriority(input: PriorityAssessmentInput): Complai
   const level: ComplaintPriorityLevel =
     score >= 80 ? 'CRITICAL' : score >= 50 ? 'HIGH' : score >= 35 ? 'MEDIUM' : 'LOW';
   const reasons = [
-    `The ${severity.toLowerCase()} severity and ${category.replaceAll('_', ' ').toLowerCase()} category contribute to the base score of ${Math.round(baseScore)}; waiting time and existing upvotes are included where applicable.`,
+    `The ${severity.toLowerCase()} severity and ${category.replaceAll('_', ' ').toLowerCase()} category contribute to the base score of ${Math.round(baseScore)}; submission-time age and existing upvotes are included where applicable.`,
   ];
 
   if (hazards.length > 0) {

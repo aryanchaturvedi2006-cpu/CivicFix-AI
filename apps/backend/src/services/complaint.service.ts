@@ -257,7 +257,8 @@ export class ComplaintService {
     category: ComplaintCategory,
     severity: SeverityLevel,
     upvotes: number,
-    createdAt: Date | string
+    createdAt: Date | string,
+    evaluatedAt: Date | string = new Date()
   ): number {
     const severityWeight: Record<SeverityLevel, number> = {
       [SeverityLevel.LOW]: 10,
@@ -277,7 +278,10 @@ export class ComplaintService {
     const safeCategory = categoryWeight[category] === undefined ? ComplaintCategory.OTHER : category;
     const safeSeverity = severityWeight[severity] === undefined ? SeverityLevel.MEDIUM : severity;
     const parsedCreatedAt = new Date(createdAt).getTime();
-    const ageMs = Number.isFinite(parsedCreatedAt) ? Math.max(0, Date.now() - parsedCreatedAt) : 0;
+    const parsedEvaluationTime = new Date(evaluatedAt).getTime();
+    const ageMs = Number.isFinite(parsedCreatedAt) && Number.isFinite(parsedEvaluationTime)
+      ? Math.max(0, parsedEvaluationTime - parsedCreatedAt)
+      : 0;
     const ageHours = ageMs / (60 * 60 * 1000);
     const ageScore = Math.min(20, ageHours * 0.25);
     const safeUpvotes = Number.isFinite(upvotes) ? Math.max(0, upvotes) : 0;
@@ -414,7 +418,7 @@ export class ComplaintService {
       title: doc.title,
       description: doc.description,
       upvotes: upvoteCount,
-      baseScore: ComplaintService.calculatePriorityScore(category, severity, upvoteCount, createdAt),
+      baseScore: ComplaintService.calculatePriorityScore(category, severity, upvoteCount, createdAt, createdAt),
     });
 
     return {

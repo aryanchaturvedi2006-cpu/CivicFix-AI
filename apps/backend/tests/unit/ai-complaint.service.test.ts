@@ -523,5 +523,14 @@ describe('M5.6 — AI Complaint Enrichment Unit Tests', () => {
     expect(result.ai).toBeNull();
     expect(result.trackingNumber).toBe('CF-20260101-LEGACY01');
     expect(result.status).toBe(ComplaintStatus.SUBMITTED);
+    expect(result.priority.score).toBe(
+      ComplaintService.calculatePriorityScore(
+        ComplaintCategory.ROAD_DAMAGE,
+        SeverityLevel.MEDIUM,
+        0,
+        legacyDoc.createdAt,
+        legacyDoc.createdAt
+      )
+    );
   });
 });
