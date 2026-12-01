@@ -95,9 +95,7 @@ export default function Layout() {
 
   const links = user?.role === 'CITIZEN'
     ? [['/', t.home], ['/submit', t.submit], ['/complaints', t.myComplaints], ['/map', t.map]]
-    : user?.role === 'WORKER'
-      ? [['/worker/tasks', t.tasks]]
-      : [['/authority', t.dashboard], ['/authority/map', t.map], ['/authority/analytics', t.analytics]];
+    : [['/authority', t.dashboard], ['/authority/map', t.map], ['/authority/analytics', t.analytics]];
 
   const signOut = async () => {
     await logout();

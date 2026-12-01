@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState, useCallback, useMemo } from 'react';
-import { MapContainer, TileLayer, Marker, Popup, useMap, useMapEvents } from 'react-leaflet';
+import { MapContainer, TileLayer, Marker, Popup, CircleMarker, Circle, useMap, useMapEvents } from 'react-leaflet';
 import L from 'leaflet';
 import { Crosshair, Loader2, AlertCircle } from 'lucide-react';
 import toast from 'react-hot-toast';
 
 export interface MapPoint {
   id?: string;
+  trackingNumber?: string;
   latitude: number;
   longitude: number;
   title?: string;
@@ -153,6 +154,7 @@ export function CivicMap({
   const [tileError, setTileError] = useState(false);
   const [locating, setLocating] = useState(false);
   const [internalCenter, setInternalCenter] = useState<[number, number]>(selectedPosition || center);
+  const [userLocation, setUserLocation] = useState<{ lat: number; lng: number; accuracy?: number } | null>(null);
 
   const useCarto = Boolean(cartoApiKey) && !tileError;
   const tileUrl = useCarto ? `${CARTO_VOYAGER_BASE_URL}?key=${encodeURIComponent(cartoApiKey)}` : OSM_FALLBACK_URL;
@@ -193,6 +195,11 @@ export function CivicMap({
         setLocating(false);
         const next: [number, number] = [result.coords.latitude, result.coords.longitude];
         setInternalCenter(next);
+        setUserLocation({
+          lat: result.coords.latitude,
+          lng: result.coords.longitude,
+          accuracy: result.coords.accuracy,
+        });
         if (selectable && onLocationSelect) {
           onLocationSelect(next);
         }
@@ -277,26 +284,74 @@ export function CivicMap({
               }}
             />
           )}
+          {userLocation && (
+            <>
+              {userLocation.accuracy && (
+                <Circle
+                  center={[userLocation.lat, userLocation.lng]}
+                  radius={Math.min(userLocation.accuracy, 500)}
+                  pathOptions={{ color: '#2563eb', fillColor: '#3b82f6', fillOpacity: 0.15, weight: 1 }}
+                />
+              )}
+              <CircleMarker
+                center={[userLocation.lat, userLocation.lng]}
+                radius={8}
+                pathOptions={{ color: '#ffffff', fillColor: '#2563eb', fillOpacity: 1, weight: 3 }}
+              >
+                <Popup>
+                  <div style={{ fontSize: '12px' }}>
+                    <b>Your Current Location</b>
+                    {userLocation.accuracy && (
+                      <div>Accuracy: ±{Math.round(userLocation.accuracy)}m</div>
+                    )}
+                  </div>
+                </Popup>
+              </CircleMarker>
+            </>
+          )}
           {!selectable &&
             markers.map((item) => {
               if (typeof item.latitude !== 'number' || typeof item.longitude !== 'number') return null;
+              const statusColor = /resolved|verified/i.test(item.status || '')
+                ? '#059669'
+                : /reject/i.test(item.status || '')
+                  ? '#dc2626'
+                  : /progress|assigned/i.test(item.status || '')
+                    ? '#d97706'
+                    : '#0f766e';
               return (
-                <Marker
+                <CircleMarker
                   key={item.id || `${item.latitude}-${item.longitude}`}
-                  position={[item.latitude, item.longitude]}
-                  icon={leafletMarkerIcon}
+                  center={[item.latitude, item.longitude]}
+                  radius={9}
+                  pathOptions={{ color: '#ffffff', fillColor: statusColor, fillOpacity: 0.95, weight: 2 }}
                 >
                   <Popup>
-                    <div style={{ maxWidth: '220px', fontSize: '13px' }}>
+                    <div style={{ maxWidth: '230px', fontSize: '13px' }}>
+                      {item.trackingNumber && (
+                        <div style={{ fontSize: '11px', fontWeight: 700, color: '#0f766e', marginBottom: '2px' }}>
+                          {item.trackingNumber}
+                        </div>
+                      )}
                       <b style={{ display: 'block', marginBottom: '4px' }}>{item.title || 'Complaint'}</b>
-                      {item.status && (
-                        <div style={{ marginBottom: '4px' }}>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px', marginBottom: '6px' }}>
+                        {item.status && (
                           <span style={{ fontSize: '11px', fontWeight: 800, padding: '2px 6px', borderRadius: '12px', background: '#dbeafe', color: '#1d4ed8' }}>
                             {item.status.replaceAll('_', ' ')}
                           </span>
-                        </div>
-                      )}
-                      {item.address && <p style={{ margin: '4px 0', color: '#64748b' }}>{item.address}</p>}
+                        )}
+                        {item.category && (
+                          <span style={{ fontSize: '11px', padding: '2px 6px', borderRadius: '12px', background: '#f1f5f9', color: '#475569' }}>
+                            {item.category.replaceAll('_', ' ')}
+                          </span>
+                        )}
+                        {item.priorityScore != null && (
+                          <span style={{ fontSize: '11px', padding: '2px 6px', borderRadius: '12px', background: '#fef3c7', color: '#92400e' }}>
+                            Priority {item.priorityScore}
+                          </span>
+                        )}
+                      </div>
+                      {item.address && <p style={{ margin: '4px 0', color: '#64748b', fontSize: '12px' }}>{item.address}</p>}
                       {item.id && (
                         <a href={`/complaints/${item.id}`} style={{ color: '#0f766e', fontWeight: 700, textDecoration: 'none' }}>
                           View details &rarr;
@@ -304,7 +359,7 @@ export function CivicMap({
                       )}
                     </div>
                   </Popup>
-                </Marker>
+                </CircleMarker>
               );
             })}
         </MapContainer>

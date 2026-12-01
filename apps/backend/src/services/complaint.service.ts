@@ -1406,32 +1406,45 @@ export class ComplaintService {
       throw new NotFoundError(`Complaint with ID '${complaintId}' not found`, 'COMPLAINT_NOT_FOUND');
     }
 
-    // Lifecycle check: proof can only be uploaded for complaints in ASSIGNED or IN_PROGRESS
-    if (doc.status !== ComplaintStatus.ASSIGNED && doc.status !== ComplaintStatus.IN_PROGRESS) {
+    // Check uploader account active status and role
+    const uploader = await UserModel.findById(context.workerId).select('isActive role');
+    if (!uploader || !uploader.isActive) {
+      throw new ForbiddenError('Account is inactive', 'WORKER_INACTIVE');
+    }
+
+    const isAdminOrAuthority = uploader.role === Role.ADMIN || uploader.role === Role.AUTHORITY;
+
+    // Lifecycle check: Admin/Authority can upload proof for active complaints; workers only for ASSIGNED or IN_PROGRESS
+    const allowedStatuses = isAdminOrAuthority
+      ? [
+          ComplaintStatus.SUBMITTED,
+          ComplaintStatus.AI_PROCESSED,
+          ComplaintStatus.PENDING_REVIEW,
+          ComplaintStatus.ASSIGNED,
+          ComplaintStatus.IN_PROGRESS,
+        ]
+      : [ComplaintStatus.ASSIGNED, ComplaintStatus.IN_PROGRESS];
+
+    if (!allowedStatuses.includes(doc.status as ComplaintStatus)) {
       throw new ValidationError(
-        `Cannot upload resolution proof for complaint in '${doc.status}' status. Proof can only be uploaded for complaints that are ASSIGNED or IN_PROGRESS.`,
+        `Cannot upload resolution proof for complaint in '${doc.status}' status.`,
         'INVALID_COMPLAINT_STATUS'
       );
     }
 
-    // Worker active assignment check
-    const isAssigned = doc.assignments?.some(
-      (a) =>
-        a.isActive === true &&
-        (a.workerId?.toString ? a.workerId.toString() : String(a.workerId)) === context.workerId
-    );
-
-    if (!isAssigned) {
-      throw new ForbiddenError(
-        'Access denied. You are not assigned to this complaint.',
-        'FORBIDDEN'
+    if (!isAdminOrAuthority) {
+      const isAssigned = doc.assignments?.some(
+        (a) =>
+          a.isActive === true &&
+          (a.workerId?.toString ? a.workerId.toString() : String(a.workerId)) === context.workerId
       );
-    }
 
-    // Check worker account active status
-    const worker = await UserModel.findById(context.workerId).select('isActive');
-    if (!worker || !worker.isActive) {
-      throw new ForbiddenError('Worker account is inactive', 'WORKER_INACTIVE');
+      if (!isAssigned) {
+        throw new ForbiddenError(
+          'Access denied. You are not assigned to this complaint.',
+          'FORBIDDEN'
+        );
+      }
     }
 
     // Store file via storage provider

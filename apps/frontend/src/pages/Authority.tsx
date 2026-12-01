@@ -1,9 +1,10 @@
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import toast from 'react-hot-toast';
-import { ExternalLink, Search, SlidersHorizontal } from 'lucide-react';
+import { ExternalLink, Search, SlidersHorizontal, MapPin, Clock } from 'lucide-react';
 import { api } from '../lib/api';
-import { Card, EmptyState, Loader, StatusBadge } from '../components/UI';
+import { Card, EmptyState, Loader, StatusBadge, HAWA_MAHAL_HERO_URL, useIndiaTimeGreeting } from '../components/UI';
+import { useAuth } from '../context/AuthContext';
 import { ResponsiveContainer, PieChart, Pie, Cell, BarChart, Bar, XAxis, YAxis, Tooltip, LineChart, Line } from 'recharts';
 import { CivicMap, JAIPUR_COORDINATES } from '../components/CivicMap';
 import { useLanguage } from '../context/LanguageContext';
@@ -11,7 +12,9 @@ import { useLanguage } from '../context/LanguageContext';
 const colors = ['#0f766e', '#14b8a6', '#0ea5e9', '#f59e0b', '#ef4444', '#8b5cf6'];
 
 export function AuthorityDashboard() {
+  const { user } = useAuth();
   const { t } = useLanguage();
+  const { greeting, time } = useIndiaTimeGreeting();
   const [items, setItems] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
@@ -42,6 +45,50 @@ export function AuthorityDashboard() {
 
   return (
     <div className="container">
+      <div className="page-heading" style={{ marginBottom: '16px', flexWrap: 'wrap' }}>
+        <div>
+          <span className="eyebrow">CIVICFIX AI · ADMINISTRATION</span>
+          <h1 style={{ margin: '4px 0 0' }}>{greeting}, {user?.fullName || 'Administrator'}</h1>
+        </div>
+        <div
+          aria-label="Current Indian Time"
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: '8px',
+            background: '#0f2942',
+            color: '#f8fafc',
+            padding: '8px 14px',
+            borderRadius: '20px',
+            fontSize: '13px',
+            fontWeight: 700,
+            fontVariantNumeric: 'tabular-nums',
+          }}
+        >
+          <Clock size={14} color="#5eead4" />
+          <span>{time} IST</span>
+        </div>
+      </div>
+
+      <section
+        className="hero"
+        style={{
+          backgroundImage: `url("${HAWA_MAHAL_HERO_URL}")`,
+          marginBottom: '24px',
+        }}
+      >
+        <div className="hero-overlay" />
+        <div className="hero-content">
+          <p style={{ fontSize: '18px', fontWeight: 600, margin: 0 }}>
+            Manage civic complaints, monitor progress, and help make Jaipur cleaner and better.
+          </p>
+          <div className="auth-location-badge" style={{ marginTop: '14px' }}>
+            <MapPin size={13} />
+            <span>Jaipur, Rajasthan</span>
+          </div>
+        </div>
+      </section>
+
       <div className="page-heading">
         <div>
           <span className="eyebrow">Authority Operations</span>
@@ -115,7 +162,7 @@ export function AuthorityDashboard() {
                 <tr key={item.id} className={item.isEscalated ? 'escalated-row' : ''}>
                   <td><b>{item.trackingNumber}</b></td>
                   <td>{item.title}</td>
-                  <td>{item.wardNumber || '—'}</td>
+                  <td>{item.wardNumber || 'Not assigned'}</td>
                   <td><b>{item.priorityScore ?? '—'}</b></td>
                   <td><StatusBadge status={item.status} /></td>
                   <td>
@@ -160,6 +207,11 @@ export function AuthorityMap() {
       <Card className="map-card" style={{ padding: '12px' }}>
         {loading ? (
           <Loader />
+        ) : complaintsWithCoords.length === 0 ? (
+          <EmptyState
+            title="No complaint locations found"
+            text="Complaints with valid saved coordinates will appear on the Admin map."
+          />
         ) : (
           <CivicMap
             center={JAIPUR_COORDINATES}

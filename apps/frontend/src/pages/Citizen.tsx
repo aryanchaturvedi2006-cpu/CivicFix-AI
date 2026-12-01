@@ -2,7 +2,7 @@ import { FormEvent, useEffect, useState } from 'react';
 import toast from 'react-hot-toast';
 import { Camera, Send, Search, PlusCircle, CheckCircle2, Clock, AlertTriangle, ArrowRight, MapPin, CloudSun, FileText, Map, ExternalLink, Zap, Award, ListChecks } from 'lucide-react';
 import { api } from '../lib/api';
-import { Card, EmptyState, Loader, StatusBadge, formatComplaintDateTime } from '../components/UI';
+import { Card, EmptyState, Loader, StatusBadge, formatComplaintDateTime, HAWA_MAHAL_HERO_URL, useIndiaTimeGreeting } from '../components/UI';
 import { Link, useNavigate } from 'react-router-dom';
 import { CivicMap, JAIPUR_COORDINATES } from '../components/CivicMap';
 import { useAuth } from '../context/AuthContext';
@@ -11,6 +11,7 @@ import { useLanguage } from '../context/LanguageContext';
 export function HomePage() {
   const { user } = useAuth();
   const { t } = useLanguage();
+  const { greeting, time } = useIndiaTimeGreeting();
   const [complaints, setComplaints] = useState<any[]>([]);
   const [totalCount, setTotalCount] = useState(0);
   const [loading, setLoading] = useState(true);
@@ -63,18 +64,40 @@ export function HomePage() {
 
   return (
     <div className="container">
+      <div className="page-heading" style={{ marginBottom: '16px', flexWrap: 'wrap' }}>
+        <div>
+          <span className="eyebrow">CIVICFIX AI · JAIPUR</span>
+          <h1 style={{ margin: '4px 0 0' }}>{greeting}, {user?.fullName || 'Citizen'}</h1>
+        </div>
+        <div
+          aria-label="Current Indian Time"
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: '8px',
+            background: '#0f2942',
+            color: '#f8fafc',
+            padding: '8px 14px',
+            borderRadius: '20px',
+            fontSize: '13px',
+            fontWeight: 700,
+            fontVariantNumeric: 'tabular-nums',
+          }}
+        >
+          <Clock size={14} color="#5eead4" />
+          <span>{time} IST</span>
+        </div>
+      </div>
+
       <section
         className="hero"
         style={{
-          backgroundImage:
-            'url("https://images.unsplash.com/photo-1477587458883-47145ed94245?auto=format&fit=crop&w=1600&q=80")',
+          backgroundImage: `url("${HAWA_MAHAL_HERO_URL}")`,
         }}
       >
         <div className="hero-overlay" />
         <div className="hero-content">
-          <span className="eyebrow">CIVICFIX AI · JAIPUR</span>
-          <h1>Good evening, {user?.fullName || 'Citizen'}</h1>
-          <p>
+          <p style={{ fontSize: '18px', fontWeight: 600, margin: 0 }}>
             Your city, your voice. Report issues, track progress, and help make Jaipur cleaner, safer and better.
           </p>
           <div className="auth-location-badge" style={{ marginTop: '14px' }}>

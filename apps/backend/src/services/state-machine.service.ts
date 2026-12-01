@@ -20,15 +20,18 @@ const ALLOWED_TRANSITIONS: TransitionRule[] = [
   // 1. Citizen intake, automated AI ingestion, or Admin triage
   { from: ComplaintStatus.SUBMITTED, to: ComplaintStatus.AI_PROCESSED, allowedRoles: [Role.ADMIN, SYSTEM_ROLE] },
   { from: ComplaintStatus.SUBMITTED, to: ComplaintStatus.PENDING_REVIEW, allowedRoles: [Role.ADMIN, Role.AUTHORITY, SYSTEM_ROLE] },
+  { from: ComplaintStatus.SUBMITTED, to: ComplaintStatus.IN_PROGRESS, allowedRoles: [Role.ADMIN, Role.AUTHORITY] },
   { from: ComplaintStatus.AI_PROCESSED, to: ComplaintStatus.PENDING_REVIEW, allowedRoles: [Role.ADMIN, Role.AUTHORITY, SYSTEM_ROLE] },
+  { from: ComplaintStatus.AI_PROCESSED, to: ComplaintStatus.IN_PROGRESS, allowedRoles: [Role.ADMIN, Role.AUTHORITY] },
 
   // 2. Authority Review
   { from: ComplaintStatus.PENDING_REVIEW, to: ComplaintStatus.ASSIGNED, allowedRoles: [Role.ADMIN, Role.AUTHORITY] },
+  { from: ComplaintStatus.PENDING_REVIEW, to: ComplaintStatus.IN_PROGRESS, allowedRoles: [Role.ADMIN, Role.AUTHORITY] },
   { from: ComplaintStatus.PENDING_REVIEW, to: ComplaintStatus.REJECTED, allowedRoles: [Role.ADMIN, Role.AUTHORITY], requiresComment: true },
 
-  // 3. Worker Progress
-  { from: ComplaintStatus.ASSIGNED, to: ComplaintStatus.IN_PROGRESS, allowedRoles: [Role.ADMIN, Role.WORKER] },
-  { from: ComplaintStatus.IN_PROGRESS, to: ComplaintStatus.RESOLVED, allowedRoles: [Role.ADMIN, Role.WORKER] },
+  // 3. Progress & Resolution
+  { from: ComplaintStatus.ASSIGNED, to: ComplaintStatus.IN_PROGRESS, allowedRoles: [Role.ADMIN, Role.AUTHORITY, Role.WORKER] },
+  { from: ComplaintStatus.IN_PROGRESS, to: ComplaintStatus.RESOLVED, allowedRoles: [Role.ADMIN, Role.AUTHORITY, Role.WORKER] },
 
   // 4. Verification / Rework
   { from: ComplaintStatus.RESOLVED, to: ComplaintStatus.VERIFIED, allowedRoles: [Role.ADMIN, Role.AUTHORITY] },

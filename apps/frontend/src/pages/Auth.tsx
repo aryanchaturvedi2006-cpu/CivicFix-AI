@@ -1,7 +1,7 @@
 import { FormEvent, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import toast from 'react-hot-toast';
-import { Eye, EyeOff, MapPin, Activity, CheckCircle2, Mail, Lock, User, Phone } from 'lucide-react';
+import { Eye, EyeOff, MapPin, Activity, CheckCircle2, Mail, Lock, User, Phone, ShieldCheck } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { CivicFixLogo } from '../components/UI';
 
@@ -11,14 +11,16 @@ const JAIPUR_HERO_PHOTO =
 export default function AuthPage({ registerMode = false }: { registerMode?: boolean }) {
   const [search] = useSearchParams();
   const mode = registerMode || search.get('mode') === 'register';
+  const [panel, setPanel] = useState<'user' | 'admin'>('user');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [fullName, setFullName] = useState('');
   const [phone, setPhone] = useState('');
   const [phoneError, setPhoneError] = useState('');
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
-  const { login, register } = useAuth();
+  const { login, register, logout } = useAuth();
   const navigate = useNavigate();
 
   const validatePhone = (value: string): { valid: boolean; formatted: string; message?: string } => {
@@ -29,6 +31,8 @@ export default function AuthPage({ registerMode = false }: { registerMode?: bool
     let candidate = trimmed;
     if (/^\d{10}$/.test(candidate)) {
       candidate = `+91${candidate}`;
+    } else if (/^91\d{10}$/.test(candidate)) {
+      candidate = `+${candidate}`;
     }
     const internationalRegex = /^\+?[1-9]\d{6,14}$/;
     if (!internationalRegex.test(candidate)) {
@@ -43,6 +47,7 @@ export default function AuthPage({ registerMode = false }: { registerMode?: bool
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
+    setFieldErrors({});
 
     let formattedPhone = phone.trim();
     if (mode) {
@@ -54,6 +59,18 @@ export default function AuthPage({ registerMode = false }: { registerMode?: bool
       }
       setPhoneError('');
       formattedPhone = phoneValidation.formatted;
+
+      if (
+        password.length < 8 ||
+        !/[A-Z]/.test(password) ||
+        !/[a-z]/.test(password) ||
+        !/[0-9]/.test(password)
+      ) {
+        const msg = 'Password must be at least 8 characters with uppercase, lowercase, and a number';
+        setFieldErrors({ password: msg });
+        toast.error(msg);
+        return;
+      }
     }
 
     setBusy(true);
@@ -61,10 +78,36 @@ export default function AuthPage({ registerMode = false }: { registerMode?: bool
       const user = mode
         ? await register({ email, password, fullName, phone: formattedPhone })
         : await login(email, password);
+
+      if (!mode && panel === 'user' && user.role !== 'CITIZEN') {
+        await logout();
+        toast.error('Admin accounts must sign in through Admin Login.');
+        return;
+      }
+
+      if (!mode && panel === 'admin' && user.role !== 'ADMIN' && user.role !== 'AUTHORITY') {
+        await logout();
+        toast.error('Access denied. This portal is restricted to Admin accounts.');
+        return;
+      }
+
       toast.success(mode ? 'Account created' : 'Welcome back');
-      navigate(user.role === 'CITIZEN' ? '/' : user.role === 'WORKER' ? '/worker/tasks' : '/authority');
+      navigate(user.role === 'CITIZEN' ? '/' : '/authority');
     } catch (error: any) {
-      toast.error(error.response?.data?.error?.message || 'Authentication failed');
+      const apiError = error.response?.data?.error;
+      const details = Array.isArray(apiError?.details) ? apiError.details : [];
+      if (details.length > 0) {
+        const nextErrors: Record<string, string> = {};
+        details.forEach((d: any) => {
+          const rawField = d.field || (Array.isArray(d.path) ? d.path[d.path.length - 1] : '');
+          const key = String(rawField).replace(/^body\./, '');
+          if (key && d.message) nextErrors[key] = d.message;
+        });
+        setFieldErrors(nextErrors);
+        toast.error(details[0]?.message || apiError?.message || 'Authentication failed');
+      } else {
+        toast.error(apiError?.message || 'Authentication failed');
+      }
     } finally {
       setBusy(false);
     }
@@ -115,13 +158,92 @@ export default function AuthPage({ registerMode = false }: { registerMode?: bool
           <div className="auth-card-logo">
             <CivicFixLogo size={36} />
           </div>
-          <div className="auth-card-tagline" style={{ marginBottom: '10px' }}>A Smarter Jaipur, Together</div>
+          <div className="auth-card-tagline" style={{ marginBottom: '12px' }}>
+            {panel === 'admin' && !mode ? 'Administration Portal' : 'A Smarter Jaipur, Together'}
+          </div>
 
-          <h2>{mode ? 'Create your account' : 'Welcome back to CivicFix AI'}</h2>
+          {!mode && (
+            <div
+              role="tablist"
+              aria-label="Login portal selection"
+              style={{
+                display: 'grid',
+                gridTemplateColumns: '1fr 1fr',
+                gap: '8px',
+                marginBottom: '18px',
+              }}
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={panel === 'user'}
+                onClick={() => {
+                  setPanel('user');
+                  setPassword('');
+                }}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '10px',
+                  padding: '10px 12px',
+                  borderRadius: '10px',
+                  border: panel === 'user' ? '1px solid #0f766e' : '1px solid var(--border)',
+                  background: panel === 'user' ? '#0f766e' : '#f1f5f9',
+                  color: panel === 'user' ? '#ffffff' : 'var(--ink)',
+                  textAlign: 'left',
+                  transition: 'background-color 0.15s ease, color 0.15s ease',
+                }}
+              >
+                <User size={18} style={{ flexShrink: 0 }} />
+                <div>
+                  <div style={{ fontSize: '13px', fontWeight: 700, lineHeight: 1.2 }}>User Login</div>
+                  <div style={{ fontSize: '11px', opacity: panel === 'user' ? 0.9 : 0.7 }}>Citizen Portal</div>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                role="tab"
+                aria-selected={panel === 'admin'}
+                onClick={() => {
+                  setPanel('admin');
+                  setPassword('');
+                }}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '10px',
+                  padding: '10px 12px',
+                  borderRadius: '10px',
+                  border: panel === 'admin' ? '1px solid #0f766e' : '1px solid var(--border)',
+                  background: panel === 'admin' ? '#0f766e' : '#f1f5f9',
+                  color: panel === 'admin' ? '#ffffff' : 'var(--ink)',
+                  textAlign: 'left',
+                  transition: 'background-color 0.15s ease, color 0.15s ease',
+                }}
+              >
+                <ShieldCheck size={18} style={{ flexShrink: 0 }} />
+                <div>
+                  <div style={{ fontSize: '13px', fontWeight: 700, lineHeight: 1.2 }}>Admin Login</div>
+                  <div style={{ fontSize: '11px', opacity: panel === 'admin' ? 0.9 : 0.7 }}>Administration Portal</div>
+                </div>
+              </button>
+            </div>
+          )}
+
+          <h2>
+            {mode
+              ? 'Create your account'
+              : panel === 'admin'
+                ? 'Admin Login'
+                : 'Welcome back to CivicFix AI'}
+          </h2>
           <p className="auth-subtitle">
             {mode
               ? 'Register to report issues, track your complaints, and help improve your city.'
-              : 'Sign in to report issues, track your complaints, and help improve your city.'}
+              : panel === 'admin'
+                ? 'Sign in with your administrator credentials to manage civic complaints.'
+                : 'Sign in to report issues, track your complaints, and help improve your city.'}
           </p>
 
           {mode && (
@@ -137,6 +259,7 @@ export default function AuthPage({ registerMode = false }: { registerMode?: bool
                   minLength={2}
                 />
               </div>
+              {fieldErrors.fullName && <span className="field-error-text">{fieldErrors.fullName}</span>}
             </label>
           )}
 
@@ -152,6 +275,7 @@ export default function AuthPage({ registerMode = false }: { registerMode?: bool
                 required
               />
             </div>
+            {fieldErrors.email && <span className="field-error-text">{fieldErrors.email}</span>}
           </label>
 
           {mode && (
@@ -170,7 +294,9 @@ export default function AuthPage({ registerMode = false }: { registerMode?: bool
                   required
                 />
               </div>
-              {phoneError && <span className="field-error-text">{phoneError}</span>}
+              {(phoneError || fieldErrors.phone) && (
+                <span className="field-error-text">{phoneError || fieldErrors.phone}</span>
+              )}
               <small className="field-hint">
                 Indian (+91) or international format (e.g. +919876543210 or 10-digit number)
               </small>
@@ -199,19 +325,22 @@ export default function AuthPage({ registerMode = false }: { registerMode?: bool
                 {showPassword ? <EyeOff size={18} /> : <Eye size={18} />}
               </button>
             </div>
+            {fieldErrors.password && <span className="field-error-text">{fieldErrors.password}</span>}
           </label>
 
           <button className="btn btn-primary btn-wide" disabled={busy} style={{ marginTop: '6px', height: '44px' }}>
-            {busy ? 'Please wait...' : mode ? 'Create account' : 'Log in'}
+            {busy ? 'Please wait...' : mode ? 'Create account' : panel === 'admin' ? 'Sign in as Admin' : 'Sign in as User'}
           </button>
 
-          <button
-            type="button"
-            className="link-button"
-            onClick={() => navigate(mode ? '/login' : '/register')}
-          >
-            {mode ? 'Already have an account? Log in' : 'New to CivicFix AI? Create an account'}
-          </button>
+          {panel === 'user' && (
+            <button
+              type="button"
+              className="link-button"
+              onClick={() => navigate(mode ? '/login' : '/register')}
+            >
+              {mode ? 'Already have an account? Log in' : 'New to CivicFix AI? Create an account'}
+            </button>
+          )}
 
           <div className="auth-skyline" aria-hidden="true">
             <svg viewBox="0 0 420 52" fill="none" xmlns="http://www.w3.org/2000/svg" width="100%" height="52">

@@ -115,7 +115,7 @@ router.patch(
   '/:id/status',
   authenticate,
   requireActiveUser,
-  authorize([Role.AUTHORITY, Role.ADMIN, Role.WORKER]),
+  authorize([Role.AUTHORITY, Role.ADMIN]),
   validate(updateComplaintStatusSchema),
   ComplaintController.updateComplaintStatus
 );
@@ -157,7 +157,7 @@ router.post(
   '/:id/proof',
   authenticate,
   requireActiveUser,
-  authorize([Role.WORKER]),
+  authorize([Role.AUTHORITY, Role.ADMIN]),
   validate(uploadResolutionProofSchema),
   uploadResolutionProof,
   ComplaintController.uploadResolutionProof

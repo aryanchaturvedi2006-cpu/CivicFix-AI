@@ -133,6 +133,13 @@ export class AuthService {
       throw new UnauthorizedError('Your account has been deactivated. Please contact support.', 'ACCOUNT_DEACTIVATED');
     }
 
+    if (user.role === Role.WORKER) {
+      throw new UnauthorizedError(
+        'Field worker accounts are disabled. Please sign in with a Citizen or Admin account.',
+        'WORKER_LOGIN_DISABLED'
+      );
+    }
+
     const isPasswordValid = await bcrypt.compare(input.password, user.passwordHash);
     const userIdStr = user._id ? user._id.toString() : (user as any).id;
 

@@ -1,4 +1,4 @@
-import { CSSProperties, ReactNode, useState } from 'react';
+import { CSSProperties, ReactNode, useEffect, useState } from 'react';
 import { AlertCircle, ImageOff, LoaderCircle } from 'lucide-react';
 
 export function Card({
@@ -68,6 +68,44 @@ export function CivicFixLogo({ light = false, size = 34 }: { light?: boolean; si
       </span>
     </div>
   );
+}
+
+export const HAWA_MAHAL_HERO_URL =
+  'https://images.unsplash.com/photo-1477587458883-47145ed94245?auto=format&fit=crop&w=1600&q=80';
+
+function getIndiaTimeAndGreeting(now: Date = new Date()): { time: string; greeting: string } {
+  const parts = new Intl.DateTimeFormat('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(now);
+
+  const hourStr = parts.find((p) => p.type === 'hour')?.value ?? '00';
+  const minStr = parts.find((p) => p.type === 'minute')?.value ?? '00';
+  const secStr = parts.find((p) => p.type === 'second')?.value ?? '00';
+  const hour = parseInt(hourStr, 10);
+
+  let greeting = 'Good night';
+  if (hour >= 5 && hour < 12) greeting = 'Good morning';
+  else if (hour >= 12 && hour < 17) greeting = 'Good afternoon';
+  else if (hour >= 17 && hour < 21) greeting = 'Good evening';
+
+  return { time: `${hourStr}:${minStr}:${secStr}`, greeting };
+}
+
+export function useIndiaTimeGreeting() {
+  const [state, setState] = useState(() => getIndiaTimeAndGreeting());
+
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setState(getIndiaTimeAndGreeting());
+    }, 1000);
+    return () => clearInterval(timer);
+  }, []);
+
+  return state;
 }
 
 export function formatComplaintDateTime(value?: string | null): string {

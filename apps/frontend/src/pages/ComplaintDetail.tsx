@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useParams, Link } from 'react-router-dom';
 import toast from 'react-hot-toast';
-import { MapPin, ThumbsUp, ArrowLeft, CheckCircle } from 'lucide-react';
+import { MapPin, ThumbsUp, Camera } from 'lucide-react';
 import { api } from '../lib/api';
 import { Card, Loader, MediaImage, StatusBadge } from '../components/UI';
 import { useAuth } from '../context/AuthContext';
@@ -14,10 +14,10 @@ export default function ComplaintDetail() {
   const { t } = useLanguage();
   const [item, setItem] = useState<any>(null);
   const [loading, setLoading] = useState(true);
-  const [workers, setWorkers] = useState<any[]>([]);
-  const [workerId, setWorkerId] = useState('');
   const [status, setStatus] = useState('');
   const [comment, setComment] = useState('');
+  const [proof, setProof] = useState<File | null>(null);
+  const [proofPreview, setProofPreview] = useState<string | null>(null);
   const [upvoted, setUpvoted] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
 
@@ -38,11 +38,6 @@ export default function ComplaintDetail() {
 
   useEffect(() => {
     fetchDetail();
-    if (user && (user.role === 'AUTHORITY' || user.role === 'ADMIN') && user.departmentId) {
-      api.get(`/departments/${user.departmentId}/workers`)
-        .then(({ data }) => setWorkers(data.data || []))
-        .catch(() => setWorkers([]));
-    }
   }, [id, user]);
 
   const upvote = async () => {
@@ -59,28 +54,25 @@ export default function ComplaintDetail() {
     }
   };
 
-  const assignWorker = async () => {
-    if (!workerId) return toast.error(t.selectWorker);
-    setBusyAction(true);
-    try {
-      await api.post(`/complaints/${id}/assign`, {
-        workerId,
-        notes: comment.trim() || undefined,
-      });
-      toast.success('Worker assigned successfully');
-      setWorkerId('');
-      fetchDetail();
-    } catch (error: any) {
-      toast.error(error.response?.data?.error?.message || 'Could not assign worker');
-    } finally {
-      setBusyAction(false);
-    }
-  };
-
   const changeStatus = async () => {
     if (!status) return toast.error(t.selectStatus);
+    if (status === 'RESOLVED') {
+      if (!comment.trim()) {
+        return toast.error('Please enter a resolution note before marking as Resolved.');
+      }
+      if (!proof) {
+        return toast.error('Please upload an after-resolution photograph before marking as Resolved.');
+      }
+    }
+
     setBusyAction(true);
     try {
+      if (status === 'RESOLVED' && proof) {
+        const form = new FormData();
+        form.append('proof', proof);
+        await api.post(`/complaints/${id}/proof`, form);
+      }
+
       await api.patch(`/complaints/${id}/status`, {
         status,
         comment: comment.trim() || undefined,
@@ -88,6 +80,8 @@ export default function ComplaintDetail() {
       toast.success('Status updated successfully');
       setStatus('');
       setComment('');
+      setProof(null);
+      setProofPreview(null);
       fetchDetail();
     } catch (error: any) {
       toast.error(error.response?.data?.error?.message || 'Could not update status');
@@ -225,55 +219,95 @@ export default function ComplaintDetail() {
       </Card>
 
       {(user?.role === 'AUTHORITY' || user?.role === 'ADMIN') && (
-        <Card style={{ marginTop: '16px' }}>
-          <h2>{t.authorityActions}</h2>
-          <div className="form-grid">
-            <label>
-              {t.assignWorker}
-              <select value={workerId} onChange={(e) => setWorkerId(e.target.value)}>
-                <option value="">{t.selectWorker}</option>
-                {workers.map((worker) => (
-                  <option key={worker.id} value={worker.id}>
-                    {worker.fullName} ({worker.phone || 'No phone'})
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label>
-              {t.changeStatus}
-              <select value={status} onChange={(e) => setStatus(e.target.value)}>
-                <option value="">{t.selectStatus}</option>
-                {['PENDING_REVIEW', 'ASSIGNED', 'IN_PROGRESS', 'RESOLVED', 'VERIFIED', 'REJECTED'].map((value) => (
-                  <option key={value} value={value}>{value.replaceAll('_', ' ')}</option>
-                ))}
-              </select>
-            </label>
-          </div>
-          <label>
-            {t.internalNotes}
-            <textarea
-              value={comment}
-              onChange={(e) => setComment(e.target.value)}
-              placeholder="Add internal assignment instructions or status change rationale..."
-            />
-          </label>
-          <div className="task-actions">
-            <button
-              type="button"
-              className="btn btn-outline"
-              onClick={assignWorker}
-              disabled={busyAction || !workerId}
-            >
-              {busyAction ? 'Saving...' : t.assignWorker}
-            </button>
-            <button
-              type="button"
-              className="btn btn-primary"
-              onClick={changeStatus}
-              disabled={busyAction || !status}
-            >
-              {busyAction ? 'Saving...' : t.changeStatus}
-            </button>
+        <Card style={{ marginTop: '18px' }}>
+          <h2 style={{ marginBottom: '18px' }}>Admin Resolution &amp; Status Control</h2>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+            <div>
+              <label style={{ display: 'flex', flexDirection: 'column', gap: '6px', fontSize: '13px', fontWeight: 700 }}>
+                <span>Complaint Status</span>
+                <select
+                  value={status}
+                  onChange={(e) => setStatus(e.target.value)}
+                  style={{
+                    width: '100%',
+                    border: '1px solid var(--border-strong)',
+                    borderRadius: '8px',
+                    padding: '10px 12px',
+                    background: '#fff',
+                  }}
+                >
+                  <option value="">{t.selectStatus}</option>
+                  {['PENDING_REVIEW', 'IN_PROGRESS', 'RESOLVED', 'VERIFIED', 'REJECTED'].map((value) => (
+                    <option key={value} value={value}>{value.replaceAll('_', ' ')}</option>
+                  ))}
+                </select>
+              </label>
+            </div>
+
+            <div>
+              <label style={{ display: 'flex', flexDirection: 'column', gap: '6px', fontSize: '13px', fontWeight: 700 }}>
+                <span>{status === 'RESOLVED' ? 'Resolution Note (Required & Citizen-Visible)' : 'Internal Notes (Admin Only)'}</span>
+                <textarea
+                  value={comment}
+                  onChange={(e) => setComment(e.target.value)}
+                  rows={4}
+                  placeholder={
+                    status === 'RESOLVED'
+                      ? 'Describe the resolution work completed...'
+                      : 'Add internal administrative notes...'
+                  }
+                  style={{
+                    width: '100%',
+                    border: '1px solid var(--border-strong)',
+                    borderRadius: '8px',
+                    padding: '10px 12px',
+                    background: '#fff',
+                    resize: 'vertical',
+                  }}
+                />
+              </label>
+            </div>
+
+            {status === 'RESOLVED' && (
+              <div style={{ padding: '14px', borderRadius: '10px', background: '#f8fafc', border: '1px solid var(--border)' }}>
+                <div style={{ fontSize: '13px', fontWeight: 700, marginBottom: '8px', color: 'var(--ink)' }}>
+                  Resolution Evidence <span className="field-required">*</span>
+                </div>
+                <p style={{ margin: '0 0 10px', fontSize: '12px', color: 'var(--muted)' }}>
+                  An after-resolution photograph is mandatory before marking this complaint as Resolved.
+                </p>
+                <label className="upload-box">
+                  <Camera size={26} />
+                  <b>Upload After-Resolution Photograph</b>
+                  <span>JPEG, PNG or WebP</span>
+                  <input
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0] || null;
+                      setProof(file);
+                      setProofPreview(file ? URL.createObjectURL(file) : null);
+                    }}
+                  />
+                </label>
+                {proofPreview && (
+                  <div style={{ marginTop: '10px', width: '130px', height: '130px', borderRadius: '8px', overflow: 'hidden' }}>
+                    <img src={proofPreview} alt="After-resolution preview" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end', paddingTop: '4px' }}>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={changeStatus}
+                disabled={busyAction || !status}
+              >
+                {busyAction ? 'Saving...' : t.changeStatus}
+              </button>
+            </div>
           </div>
         </Card>
       )}
