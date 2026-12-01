@@ -1,0 +1,425 @@
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import mongoose from 'mongoose';
+import { DuplicateDetectionService } from '../../src/services/duplicate-detection.service.js';
+import { AIClient } from '../../src/services/ai-client.service.js';
+import { AuditService } from '../../src/services/audit.service.js';
+import { ComplaintModel } from '../../src/models/index.js';
+import { ComplaintCategory, ComplaintStatus } from '../../src/constants/status.js';
+import { Role } from '../../src/constants/roles.js';
+
+vi.mock('../../src/models/index.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/models/index.js')>();
+  return {
+    ...actual,
+    ComplaintModel: {
+      find: vi.fn(),
+      findById: vi.fn(),
+      countDocuments: vi.fn(),
+    },
+  };
+});
+
+vi.mock('../../src/services/audit.service.js', () => ({
+  AuditService: {
+    log: vi.fn().mockResolvedValue(undefined),
+  },
+}));
+
+describe('DuplicateDetectionService — Comprehensive 9-Scenario Unit Suite', () => {
+  const baseLat = 12.9716;
+  const baseLng = 77.5946;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  function mockComplaintQuery(docs: any[]) {
+    const chain = {
+      sort: vi.fn().mockReturnThis(),
+      limit: vi.fn().mockResolvedValue(docs),
+      select: vi.fn().mockReturnThis(),
+      lean: vi.fn().mockResolvedValue(docs),
+    };
+    (ComplaintModel.find as any).mockReturnValue(chain);
+    return chain;
+  }
+
+  // Test 1: Same category, same location, and similar description
+  it('1. detects duplicate when category, location, and description match', async () => {
+    const candId = new mongoose.Types.ObjectId();
+    mockComplaintQuery([
+      {
+        _id: candId,
+        trackingNumber: 'CF-20261201-POT1',
+        citizenId: new mongoose.Types.ObjectId(),
+        title: 'Deep pothole on Main Road',
+        description: 'Large pothole near main road junction damaging vehicles',
+        category: ComplaintCategory.ROAD_DAMAGE,
+        status: ComplaintStatus.SUBMITTED,
+        latitude: baseLat,
+        longitude: baseLng,
+        address: '42 Main Road, Ward 5',
+        wardNumber: '5',
+        isDuplicate: false,
+        createdAt: new Date(),
+      },
+    ]);
+
+    vi.spyOn(AIClient, 'compareSimilarity').mockResolvedValueOnce({
+      targetId: 't-1',
+      comparisons: [
+        {
+          candidateId: candId.toString(),
+          similarityScore: 0.86,
+          semanticScore: null,
+          lexicalScore: 0.86,
+          sharedKeywords: ['pothole', 'road'],
+          confidenceBand: 'HIGH',
+        },
+      ],
+      engine: 'lexical-fallback-v1',
+      modelVersion: 'rule-engine-v1',
+      processedAt: new Date().toISOString(),
+    });
+
+    const result = await DuplicateDetectionService.detectDuplicates({
+      title: 'Huge pothole on Main Road',
+      description: 'Deep pothole at Main Road junction causing vehicle damage',
+      category: ComplaintCategory.ROAD_DAMAGE,
+      latitude: baseLat + 0.0001, // ~11m away
+      longitude: baseLng,
+    });
+
+    expect(result.locationAvailable).toBe(true);
+    expect(result.hasPotentialDuplicates).toBe(true);
+    expect(result.suggestions).toHaveLength(1);
+    expect(result.suggestions[0].trackingNumber).toBe('CF-20261201-POT1');
+    expect(result.suggestions[0].combinedScore).toBeGreaterThanOrEqual(0.45);
+    expect(result.suggestions[0].confidenceBand).toBe('HIGH');
+  });
+
+  // Test 2: Same location but different complaint category
+  it('2. does not flag duplicate when location is identical but category is unrelated', async () => {
+    const candId = new mongoose.Types.ObjectId();
+    // Simulate DB returning a candidate of unrelated category (or empty due to category filter)
+    mockComplaintQuery([
+      {
+        _id: candId,
+        trackingNumber: 'CF-20261201-STR1',
+        title: 'Broken streetlight on Main Road',
+        description: 'Streetlight pole is dark at night',
+        category: ComplaintCategory.STREETLIGHT,
+        status: ComplaintStatus.SUBMITTED,
+        latitude: baseLat,
+        longitude: baseLng,
+        isDuplicate: false,
+        createdAt: new Date(),
+      },
+    ]);
+
+    vi.spyOn(AIClient, 'compareSimilarity').mockResolvedValueOnce({
+      targetId: 't-2',
+      comparisons: [
+        {
+          candidateId: candId.toString(),
+          similarityScore: 0.5,
+          semanticScore: null,
+          lexicalScore: 0.5,
+          sharedKeywords: ['road'],
+          confidenceBand: 'MEDIUM',
+        },
+      ],
+      engine: 'lexical-fallback-v1',
+      modelVersion: 'rule-engine-v1',
+      processedAt: new Date().toISOString(),
+    });
+
+    const result = await DuplicateDetectionService.detectDuplicates({
+      title: 'Overflowing garbage on Main Road',
+      description: 'Garbage bin overflowing on Main Road',
+      category: ComplaintCategory.GARBAGE,
+      latitude: baseLat,
+      longitude: baseLng,
+    });
+
+    // Category compatibility between GARBAGE and STREETLIGHT is 0 -> combinedScore is 0
+    expect(result.hasPotentialDuplicates).toBe(false);
+    expect(result.suggestions).toHaveLength(0);
+  });
+
+  // Test 3: Same category but distant locations
+  it('3. does not flag duplicate when category matches but locations are distant (> radius)', async () => {
+    const candId = new mongoose.Types.ObjectId();
+    mockComplaintQuery([
+      {
+        _id: candId,
+        trackingNumber: 'CF-20261201-DIST1',
+        title: 'Deep pothole on Main Road',
+        description: 'Large pothole damaging cars',
+        category: ComplaintCategory.ROAD_DAMAGE,
+        status: ComplaintStatus.SUBMITTED,
+        latitude: baseLat + 0.02, // ~2.2 km away
+        longitude: baseLng,
+        isDuplicate: false,
+        createdAt: new Date(),
+      },
+    ]);
+
+    const compareSpy = vi.spyOn(AIClient, 'compareSimilarity');
+
+    const result = await DuplicateDetectionService.detectDuplicates({
+      title: 'Deep pothole on Main Road',
+      description: 'Large pothole damaging cars',
+      category: ComplaintCategory.ROAD_DAMAGE,
+      latitude: baseLat,
+      longitude: baseLng,
+    });
+
+    expect(result.hasPotentialDuplicates).toBe(false);
+    expect(result.suggestions).toHaveLength(0);
+    expect(compareSpy).not.toHaveBeenCalled();
+  });
+
+  // Test 4: Similar descriptions at different locations
+  it('4. does not flag duplicate for identical descriptions at distant locations', async () => {
+    const candId = new mongoose.Types.ObjectId();
+    mockComplaintQuery([
+      {
+        _id: candId,
+        trackingNumber: 'CF-20261201-DIFFLOC',
+        title: 'Water pipe burst and flooding street',
+        description: 'Drinking water leaking heavily from underground pipeline',
+        category: ComplaintCategory.WATER_LEAKAGE,
+        status: ComplaintStatus.IN_PROGRESS,
+        latitude: baseLat,
+        longitude: baseLng + 0.01, // ~1.1 km away
+        isDuplicate: false,
+        createdAt: new Date(),
+      },
+    ]);
+
+    const result = await DuplicateDetectionService.detectDuplicates({
+      title: 'Water pipe burst and flooding street',
+      description: 'Drinking water leaking heavily from underground pipeline',
+      category: ComplaintCategory.WATER_LEAKAGE,
+      latitude: baseLat,
+      longitude: baseLng,
+    });
+
+    expect(result.hasPotentialDuplicates).toBe(false);
+    expect(result.suggestions).toHaveLength(0);
+  });
+
+  // Test 5: Complaints with missing coordinates
+  it('5. handles missing coordinates gracefully without crashing or false matching', async () => {
+    const result = await DuplicateDetectionService.detectDuplicates({
+      title: 'Deep pothole on Main Road',
+      description: 'Large pothole near bus stop causing hazard',
+      category: ComplaintCategory.ROAD_DAMAGE,
+      latitude: null,
+      longitude: undefined,
+    });
+
+    expect(result.locationAvailable).toBe(false);
+    expect(result.hasPotentialDuplicates).toBe(false);
+    expect(result.suggestions).toEqual([]);
+    expect(result.citizenSuggestions).toEqual([]);
+    expect(ComplaintModel.find).not.toHaveBeenCalled();
+  });
+
+  // Test 6: Complaints with different wording but the same underlying issue (local fallback test too)
+  it('6. detects duplicate for different wording describing the same underlying issue', async () => {
+    const candId = new mongoose.Types.ObjectId();
+    mockComplaintQuery([
+      {
+        _id: candId,
+        trackingNumber: 'CF-20261201-PARA1',
+        title: 'Broken street light near gate',
+        description: 'The electric pole lamp is out of order leaving street dark',
+        category: ComplaintCategory.STREETLIGHT,
+        status: ComplaintStatus.PENDING_REVIEW,
+        latitude: baseLat,
+        longitude: baseLng,
+        isDuplicate: false,
+        createdAt: new Date(),
+      },
+    ]);
+
+    // Simulate AI service unavailable -> exercises local lexical fallback with synonym normalization
+    vi.spyOn(AIClient, 'compareSimilarity').mockRejectedValueOnce(new Error('AI service offline'));
+
+    const result = await DuplicateDetectionService.detectDuplicates({
+      title: 'Lamp post not working',
+      description: 'Streetlight pole bulb is broken and causing darkness',
+      category: ComplaintCategory.STREETLIGHT,
+      latitude: baseLat + 0.00005,
+      longitude: baseLng,
+    });
+
+    expect(result.hasPotentialDuplicates).toBe(true);
+    expect(result.suggestions).toHaveLength(1);
+    expect(result.suggestions[0].similarityScore).toBeGreaterThanOrEqual(0.45);
+  });
+
+  // Test 7: False-positive cases (same location + same category, different actual issue)
+  it('7. rejects false-positive when location and category match but description is unrelated', async () => {
+    const candId = new mongoose.Types.ObjectId();
+    mockComplaintQuery([
+      {
+        _id: candId,
+        trackingNumber: 'CF-20261201-FP1',
+        title: 'Broken guard rail on bridge',
+        description: 'Metal safety railing on pedestrian bridge is bent and loose',
+        category: ComplaintCategory.ROAD_DAMAGE,
+        status: ComplaintStatus.SUBMITTED,
+        latitude: baseLat,
+        longitude: baseLng,
+        isDuplicate: false,
+        createdAt: new Date(),
+      },
+    ]);
+
+    vi.spyOn(AIClient, 'compareSimilarity').mockResolvedValueOnce({
+      targetId: 't-7',
+      comparisons: [
+        {
+          candidateId: candId.toString(),
+          similarityScore: 0.12,
+          semanticScore: null,
+          lexicalScore: 0.12,
+          sharedKeywords: [],
+          confidenceBand: 'LOW',
+        },
+      ],
+      engine: 'lexical-fallback-v1',
+      modelVersion: 'rule-engine-v1',
+      processedAt: new Date().toISOString(),
+    });
+
+    const result = await DuplicateDetectionService.detectDuplicates({
+      title: 'Deep pothole near traffic signal',
+      description: 'Asphalt crater in middle lane causing flat tires',
+      category: ComplaintCategory.ROAD_DAMAGE,
+      latitude: baseLat,
+      longitude: baseLng,
+    });
+
+    expect(result.hasPotentialDuplicates).toBe(false);
+    expect(result.suggestions).toHaveLength(0);
+  });
+
+  // Test 8: Admin rejection/dismissal of duplicate suggestions
+  it('8. allows Admin to reject/dismiss duplicate suggestions without deleting or closing complaint', async () => {
+    const complaintId = new mongoose.Types.ObjectId();
+    const candidateId = new mongoose.Types.ObjectId();
+    const adminId = new mongoose.Types.ObjectId().toString();
+
+    const mockDoc: any = {
+      _id: complaintId,
+      trackingNumber: 'CF-20261201-REV1',
+      status: ComplaintStatus.SUBMITTED,
+      isDuplicate: false,
+      duplicateReviewStatus: 'PENDING_REVIEW',
+      ai: {
+        candidateSimilarities: [
+          {
+            candidateId,
+            similarityScore: 0.78,
+            lexicalScore: 0.78,
+            sharedKeywords: ['pothole'],
+            confidenceBand: 'HIGH',
+            reviewStatus: 'PENDING',
+          },
+        ],
+      },
+      save: vi.fn().mockResolvedValue(true),
+    };
+
+    (ComplaintModel.findById as any).mockResolvedValueOnce(mockDoc);
+
+    const dismissed = await DuplicateDetectionService.dismissDuplicateSuggestions(
+      complaintId.toString(),
+      { candidateId: candidateId.toString(), reason: 'Different potholes on opposite lanes' },
+      { id: adminId, role: Role.ADMIN }
+    );
+
+    expect(dismissed.isDuplicate).toBe(false);
+    expect(dismissed.duplicateReviewStatus).toBe('DISMISSED');
+    expect(mockDoc.status).toBe(ComplaintStatus.SUBMITTED);
+    expect(mockDoc.ai.candidateSimilarities[0].reviewStatus).toBe('DISMISSED');
+    expect(mockDoc.save).toHaveBeenCalled();
+    expect(AuditService.log).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: 'DUPLICATE_SUGGESTION_DISMISSED',
+        entityId: complaintId.toString(),
+      })
+    );
+  });
+
+  // Test 9: Citizen privacy when duplicate suggestions are displayed
+  it('9. strips citizen PII and private address from citizen-facing duplicate suggestions', async () => {
+    const complaintId = new mongoose.Types.ObjectId();
+    const otherCitizenId = new mongoose.Types.ObjectId();
+    const ownerCitizenId = new mongoose.Types.ObjectId();
+    const candidateId = new mongoose.Types.ObjectId();
+
+    const complaintDoc = {
+      _id: complaintId,
+      trackingNumber: 'CF-20261201-CIT1',
+      citizenId: ownerCitizenId,
+      title: 'Pothole on Main Road',
+      category: ComplaintCategory.ROAD_DAMAGE,
+      status: ComplaintStatus.SUBMITTED,
+      latitude: baseLat,
+      longitude: baseLng,
+      isDuplicate: false,
+      duplicateReviewStatus: 'PENDING_REVIEW',
+      ai: {
+        candidateSimilarities: [
+          {
+            candidateId,
+            similarityScore: 0.82,
+            lexicalScore: 0.82,
+            sharedKeywords: ['pothole'],
+            confidenceBand: 'HIGH',
+            reviewStatus: 'PENDING',
+          },
+        ],
+      },
+    };
+
+    const candidateDoc = {
+      _id: candidateId,
+      trackingNumber: 'CF-20261201-OTHER',
+      citizenId: otherCitizenId,
+      title: 'Deep pothole near junction',
+      category: ComplaintCategory.ROAD_DAMAGE,
+      description: 'Private phone 9999999999 reported near House #14',
+      status: ComplaintStatus.SUBMITTED,
+      latitude: baseLat,
+      longitude: baseLng,
+      address: 'House #14, Private Lane',
+      wardNumber: '5',
+      createdAt: new Date(),
+    };
+
+    (ComplaintModel.findById as any).mockReturnValueOnce({
+      lean: vi.fn().mockResolvedValue(complaintDoc),
+    });
+    mockComplaintQuery([candidateDoc]);
+
+    const citizenResult = await DuplicateDetectionService.getDuplicateDetailsForComplaint(
+      complaintId.toString(),
+      { id: ownerCitizenId.toString(), role: Role.CITIZEN }
+    );
+
+    expect(citizenResult.hasDuplicateWarning).toBe(true);
+    expect(citizenResult.suggestions).toHaveLength(1);
+    const suggestion: any = citizenResult.suggestions[0];
+    expect(suggestion.trackingNumber).toBe('CF-20261201-OTHER');
+    expect(suggestion.citizenId).toBeUndefined();
+    expect(suggestion.description).toBeUndefined();
+    expect(suggestion.location).toBeUndefined();
+    expect(suggestion.address).toBeUndefined();
+  });
+});

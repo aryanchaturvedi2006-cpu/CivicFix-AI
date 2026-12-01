@@ -294,7 +294,7 @@ describe('Upvote & Auto-Duplicate Detection HTTP Integration Tests — M5.2', ()
       expect(res.body.data.primaryComplaint.trackingNumber).toBe('CF-20261129-PRIM01');
       expect(mockService.submitComplaint).toHaveBeenCalledWith(
         expect.anything(),
-        expect.objectContaining({ autoDetectDuplicates: true })
+        expect.objectContaining({ autoDetectDuplicates: false })
       );
     });
   });

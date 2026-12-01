@@ -32,6 +32,16 @@ const envSchema = z.object({
   AI_SERVICE_URL: z.string().url().default('http://localhost:8000'),
   AI_SERVICE_TIMEOUT_MS: z.coerce.number().default(3000),
 
+  // Duplicate Complaint Detection
+  DUPLICATE_RADIUS_METERS: z.coerce.number().positive().default(100),
+  DUPLICATE_SIMILARITY_THRESHOLD: z.coerce.number().min(0).max(1).default(0.45),
+  DUPLICATE_TIME_WINDOW_DAYS: z.coerce.number().positive().default(7),
+  DUPLICATE_MAX_CANDIDATES: z.coerce.number().int().min(1).max(10).default(5),
+  AUTO_MARK_DUPLICATES: z
+    .enum(['true', 'false'])
+    .default('false')
+    .transform((v) => v === 'true'),
+
   // Storage
   STORAGE_PROVIDER: z.enum(['local', 'cloudinary']).default('local'),
   UPLOAD_DIR: z.string().default('./uploads'),

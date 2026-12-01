@@ -30,6 +30,13 @@ STOPWORDS = {
     "who", "whom", "why", "will", "with", "you", "your", "yours", "yourself",
     "yourselves", "please", "sir", "madam", "help", "need", "issue", "problem",
     "bus", "stop", "station",
+    # Generic time/location/filler words that inflate false positives across unrelated issues
+    "near", "nearby", "opposite", "behind", "front", "corner", "around", "since",
+    "day", "days", "week", "weeks", "month", "months", "morning", "evening",
+    "night", "yesterday", "today", "urgent", "urgently", "immediately", "asap",
+    "citizen", "citizens", "resident", "residents", "people", "public", "facing",
+    "causing", "area", "locality", "colony", "sector", "ward", "zone", "there",
+    "much", "many", "lot", "lots", "getting", "became", "become", "still",
 
     # Common Hindi / Hinglish functional words
     "hai", "hain", "pe", "par", "ko", "se", "aur", "ka", "ki", "ke", "mein",
@@ -39,7 +46,28 @@ STOPWORDS = {
     "bahut", "kripya", "kripyae", "poore", "poora", "pura",
 }
 
-# Transliterated Hindi/Hinglish civic domain synonyms mapped to canonical terms
+# Multi-word civic phrases normalized before tokenization
+CIVIC_PHRASES = (
+    ("not working", "broken"),
+    ("out of order", "broken"),
+    ("stopped working", "broken"),
+    ("street light", "lamp"),
+    ("street lights", "lamp"),
+    ("lamp post", "lamp"),
+    ("light pole", "lamp"),
+    ("electric pole", "lamp"),
+    ("water logging", "waterlogging"),
+    ("man hole", "manhole"),
+    ("garbage bin", "bin"),
+    ("trash can", "bin"),
+    ("waste bin", "bin"),
+    ("bad smell", "smell"),
+    ("foul smell", "smell"),
+    ("pot hole", "pothole"),
+    ("pot holes", "pothole"),
+)
+
+# Transliterated Hindi/Hinglish and English civic domain synonyms mapped to canonical terms
 CIVIC_SYNONYMS = {
     # Garbage & Sanitation
     "kachra": "garbage",
@@ -51,12 +79,21 @@ CIVIC_SYNONYMS = {
     "waste": "garbage",
     "rubbish": "garbage",
     "litter": "garbage",
+    "debris": "garbage",
+    "filth": "garbage",
     "dump": "garbage",
+    "dumping": "garbage",
     "dustbin": "bin",
+    "container": "bin",
     "stink": "smell",
     "stinking": "smell",
+    "odor": "smell",
+    "odour": "smell",
     "badboo": "smell",
+    "rotting": "smell",
     "safai": "cleaning",
+    "uncollected": "piled",
+    "piled": "piled",
 
     # Roads & Infrastructure
     "sadak": "road",
@@ -65,6 +102,11 @@ CIVIC_SYNONYMS = {
     "rasta": "road",
     "raste": "road",
     "raasta": "road",
+    "roadway": "road",
+    "highway": "road",
+    "asphalt": "road",
+    "tarmac": "road",
+    "lane": "road",
     "gaddha": "pothole",
     "gaddhe": "pothole",
     "gaddho": "pothole",
@@ -72,47 +114,109 @@ CIVIC_SYNONYMS = {
     "khaddhe": "pothole",
     "khaddho": "pothole",
     "crater": "pothole",
+    "craters": "pothole",
     "potholes": "pothole",
+    "pit": "pothole",
+    "pits": "pothole",
+    "ditch": "pothole",
+    "sunken": "pothole",
+    "caved": "pothole",
     "footpath": "pavement",
     "sidewalk": "pavement",
+    "vehicle": "vehicle",
+    "vehicles": "vehicle",
+    "car": "vehicle",
+    "cars": "vehicle",
+    "bike": "vehicle",
+    "bikes": "vehicle",
+    "motorist": "vehicle",
+    "motorists": "vehicle",
+    "traffic": "vehicle",
+    "commuters": "vehicle",
+    "hazard": "hazard",
+    "hazardous": "hazard",
+    "dangerous": "hazard",
+    "danger": "hazard",
+    "unsafe": "hazard",
+    "risk": "hazard",
+    "deep": "large",
+    "big": "large",
+    "huge": "large",
+    "massive": "large",
+    "giant": "large",
 
     # Water & Drainage
     "paani": "water",
     "pani": "water",
     "jal": "water",
+    "waterlogging": "water",
+    "flooding": "water",
+    "flooded": "water",
+    "puddle": "water",
     "pipe": "pipeline",
     "pipes": "pipeline",
+    "mainline": "pipeline",
+    "tap": "pipeline",
+    "valve": "pipeline",
     "naali": "drain",
     "nali": "drain",
     "gutter": "drain",
     "sewer": "drain",
+    "sewage": "drain",
     "sewerage": "drain",
+    "drainage": "drain",
     "manhole": "drain",
+    "culvert": "drain",
     "blockage": "clog",
     "blocked": "clog",
+    "clogged": "clog",
+    "choked": "clog",
+    "stagnant": "clog",
     "overflowing": "overflow",
+    "overflows": "overflow",
+    "backflow": "overflow",
 
     # Streetlights & Electrical
     "bijli": "electric",
+    "streetlight": "lamp",
+    "streetlights": "lamp",
     "light": "lamp",
     "lights": "lamp",
     "batti": "lamp",
     "battie": "lamp",
+    "bulb": "lamp",
     "pole": "lamp",
+    "post": "lamp",
     "andhera": "dark",
     "darkness": "dark",
+    "blackout": "dark",
+    "unlit": "dark",
+    "outage": "dark",
+    "flickering": "broken",
 
     # Incident conditions
     "toota": "broken",
     "tuta": "broken",
     "tooti": "broken",
+    "faulty": "broken",
+    "defective": "broken",
+    "nonfunctional": "broken",
+    "malfunctioning": "broken",
     "kharaab": "damaged",
     "kharab": "damaged",
     "damage": "damaged",
     "damaging": "damaged",
+    "cracked": "damaged",
+    "uneven": "damaged",
     "burst": "leaking",
+    "rupture": "leaking",
+    "ruptured": "leaking",
     "leak": "leaking",
+    "leaks": "leaking",
+    "leaked": "leaking",
     "leakage": "leaking",
+    "oozing": "leaking",
+    "seeping": "leaking",
 }
 
 
@@ -173,12 +277,14 @@ class SimilarityBatchResponse(BaseModel):
 def normalize_text(text: str) -> list[str]:
     """
     Normalizes input text by:
-    1. Lowercasing.
+    1. Lowercasing and normalizing multi-word civic phrases.
     2. Extracting alphabetical word tokens.
-    3. Mapping transliterated Hindi/Hinglish terms to canonical forms.
-    4. Removing common English stopwords.
+    3. Mapping English and Hindi/Hinglish terms to canonical forms.
+    4. Removing common English, Hindi, and generic filler stopwords.
     """
     cleaned = text.lower()
+    for phrase, replacement in CIVIC_PHRASES:
+        cleaned = cleaned.replace(phrase, replacement)
     raw_tokens = re.findall(r"[a-z]+", cleaned)
     tokens: list[str] = []
     for token in raw_tokens:

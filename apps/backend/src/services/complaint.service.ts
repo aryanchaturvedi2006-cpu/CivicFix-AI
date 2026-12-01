@@ -8,7 +8,9 @@ import {
   MediaType,
 } from '../constants/status.js';
 import { Role } from '../constants/roles.js';
-import { ComplaintModel, UserModel, DepartmentModel, UpvoteModel } from '../models/index.js';
+import { ComplaintModel, UserModel, DepartmentModel, UpvoteModel, DuplicateReviewStatus } from '../models/index.js';
+import { env } from '../config/env.js';
+import { DuplicateDetectionService, CitizenDuplicateSuggestion } from './duplicate-detection.service.js';
 import { SubmitComplaintInput } from '../validators/complaint.validator.js';
 import { IStorageProvider, StoredFile } from './storage/storage.interface.js';
 import { getStorageProvider, cleanupUploadedFiles } from './storage/index.js';
@@ -23,8 +25,8 @@ import { logger } from '../utils/logger.util.js';
 import { ComplaintStateMachine, SYSTEM_ROLE } from './state-machine.service.js';
 import { AIClient } from './ai-client.service.js';
 
-export const DEFAULT_DUPLICATE_RADIUS_METRES = 100;
-export const DEFAULT_DUPLICATE_TIME_WINDOW_DAYS = 7;
+export const DEFAULT_DUPLICATE_RADIUS_METRES = env.DUPLICATE_RADIUS_METERS;
+export const DEFAULT_DUPLICATE_TIME_WINDOW_DAYS = env.DUPLICATE_TIME_WINDOW_DAYS;
 
 /**
  * Service input contract for complaint submission.
@@ -103,6 +105,12 @@ export interface ComplaintSubmissionResult {
   wardNumber: string | null;
   isDuplicate?: boolean;
   primaryComplaintId?: string | null;
+  duplicateReviewStatus?: DuplicateReviewStatus;
+  duplicateWarning?: {
+    hasPotentialDuplicates: boolean;
+    message: string;
+    suggestions: CitizenDuplicateSuggestion[];
+  } | null;
   primaryComplaint?: {
     id: string;
     trackingNumber: string;
@@ -133,6 +141,9 @@ export interface ComplaintSubmissionResult {
       lexicalScore: number;
       sharedKeywords: string[];
       confidenceBand: 'LOW' | 'MEDIUM' | 'HIGH';
+      distanceMeters?: number | null;
+      combinedScore?: number | null;
+      reviewStatus?: 'PENDING' | 'CONFIRMED' | 'DISMISSED';
     }>;
   } | null;
   createdAt: Date;
@@ -389,6 +400,7 @@ export class ComplaintService {
       wardNumber: doc.wardNumber ?? null,
       isDuplicate: doc.isDuplicate ?? false,
       primaryComplaintId: doc.primaryComplaintId ? (doc.primaryComplaintId._id ? doc.primaryComplaintId._id.toString() : doc.primaryComplaintId.toString()) : null,
+      duplicateReviewStatus: doc.duplicateReviewStatus ?? 'NONE',
       primaryComplaint: doc.primaryComplaintId && typeof doc.primaryComplaintId === 'object' && doc.primaryComplaintId.trackingNumber
         ? {
             id: doc.primaryComplaintId._id ? doc.primaryComplaintId._id.toString() : (doc.primaryComplaintId.id?.toString ? doc.primaryComplaintId.id.toString() : String(doc.primaryComplaintId.id)),
@@ -432,6 +444,9 @@ export class ComplaintService {
                   lexicalScore: typeof cs.lexicalScore === 'number' ? cs.lexicalScore : 0,
                   sharedKeywords: Array.isArray(cs.sharedKeywords) ? cs.sharedKeywords : [],
                   confidenceBand: cs.confidenceBand || 'LOW',
+                  ...(typeof cs.distanceMeters === 'number' ? { distanceMeters: cs.distanceMeters } : {}),
+                  ...(typeof cs.combinedScore === 'number' ? { combinedScore: cs.combinedScore } : {}),
+                  ...(cs.reviewStatus ? { reviewStatus: cs.reviewStatus } : {}),
                 }))
               : [],
           }
@@ -1023,20 +1038,131 @@ export class ComplaintService {
                     candidateSimilarities: [],
                   };
                 }
-                complaint.ai.candidateSimilarities = simResponse.comparisons.map((c) => ({
-                  candidateId: new mongoose.Types.ObjectId(c.candidateId),
-                  similarityScore: c.similarityScore,
-                  semanticScore: c.semanticScore,
-                  lexicalScore: c.lexicalScore,
-                  sharedKeywords: c.sharedKeywords,
-                  confidenceBand: c.confidenceBand,
-                }));
+                const candidateMetaById = new Map<string, any>();
+                try {
+                  const candidateIds = simResponse.comparisons.map(
+                    (c) => new mongoose.Types.ObjectId(c.candidateId)
+                  );
+                  const metaQuery = ComplaintModel.find({ _id: { $in: candidateIds } });
+                  const metaDocs =
+                    metaQuery && typeof (metaQuery as any).select === 'function'
+                      ? await (metaQuery as any)
+                          .select('trackingNumber title category status latitude longitude createdAt')
+                          .lean()
+                      : Array.isArray(metaQuery)
+                        ? metaQuery
+                        : [];
+                  if (Array.isArray(metaDocs)) {
+                    for (const md of metaDocs) {
+                      if (md && md._id) {
+                        candidateMetaById.set(md._id.toString(), md);
+                      }
+                    }
+                  }
+                } catch {
+                  // Safe fallback when ComplaintModel.find is mocked without chaining
+                }
+
+                const radiusUsed = context.duplicateRadiusMeters ?? DEFAULT_DUPLICATE_RADIUS_METRES;
+                complaint.ai.candidateSimilarities = simResponse.comparisons.map((c) => {
+                  const meta = candidateMetaById.get(c.candidateId);
+                  const dist =
+                    meta &&
+                    typeof meta.latitude === 'number' &&
+                    typeof meta.longitude === 'number'
+                      ? Number(
+                          calculateHaversineDistance(
+                            input.latitude,
+                            input.longitude,
+                            meta.latitude,
+                            meta.longitude
+                          ).toFixed(2)
+                        )
+                      : null;
+                  const combined =
+                    dist !== null && meta?.category && meta?.status
+                      ? DuplicateDetectionService.computeCombinedScore({
+                          textSimilarity: c.similarityScore,
+                          distanceMeters: dist,
+                          radiusMeters: radiusUsed,
+                          categoryA: input.category,
+                          categoryB: meta.category,
+                          candidateStatus: meta.status,
+                        })
+                      : null;
+
+                  return {
+                    candidateId: new mongoose.Types.ObjectId(c.candidateId),
+                    similarityScore: c.similarityScore,
+                    semanticScore: c.semanticScore,
+                    lexicalScore: c.lexicalScore,
+                    sharedKeywords: c.sharedKeywords,
+                    confidenceBand: c.confidenceBand,
+                    distanceMeters: dist,
+                    combinedScore: combined,
+                    reviewStatus: 'PENDING' as const,
+                  };
+                });
+
+                const flaggedComparisons = simResponse.comparisons.filter((c) => {
+                  const stored = complaint.ai?.candidateSimilarities?.find(
+                    (cs) => cs.candidateId.toString() === c.candidateId
+                  );
+                  const effectiveScore =
+                    typeof stored?.combinedScore === 'number'
+                      ? stored.combinedScore
+                      : c.similarityScore;
+                  return (
+                    c.similarityScore >= env.DUPLICATE_SIMILARITY_THRESHOLD &&
+                    effectiveScore >= env.DUPLICATE_SIMILARITY_THRESHOLD
+                  );
+                });
+                if (flaggedComparisons.length > 0 && !complaint.isDuplicate) {
+                  complaint.duplicateReviewStatus = 'PENDING_REVIEW';
+                }
+
                 await complaint.save();
 
                 const prevPrimary = createdResult?.primaryComplaint;
                 createdResult = ComplaintService.mapDocToResult(complaint);
                 if (prevPrimary && createdResult) {
                   createdResult.primaryComplaint = prevPrimary;
+                }
+                if (flaggedComparisons.length > 0 && createdResult) {
+                  const candidateById = new Map(advisoryCandidates.map((ac) => [ac.id, ac]));
+                  createdResult.duplicateWarning = {
+                    hasPotentialDuplicates: true,
+                    message:
+                      'Similar complaint(s) were found nearby. Your complaint has been registered with its own tracking number and flagged for admin review.',
+                    suggestions: flaggedComparisons.map((fc) => {
+                      const cand = candidateById.get(fc.candidateId) as any;
+                      const meta = candidateMetaById.get(fc.candidateId);
+                      const stored = complaint.ai?.candidateSimilarities?.find(
+                        (cs) => cs.candidateId.toString() === fc.candidateId
+                      );
+                      return {
+                        complaintId: fc.candidateId,
+                        trackingNumber: meta?.trackingNumber || cand?.trackingNumber || '',
+                        title: meta?.title || cand?.title || '',
+                        category: meta?.category || cand?.category || input.category,
+                        status: meta?.status || cand?.status || ComplaintStatus.SUBMITTED,
+                        distanceMeters:
+                          typeof stored?.distanceMeters === 'number'
+                            ? stored.distanceMeters
+                            : typeof cand?.distanceMeters === 'number'
+                              ? cand.distanceMeters
+                              : 0,
+                        similarityScore: fc.similarityScore,
+                        confidenceBand: fc.confidenceBand,
+                        sharedKeywords: fc.sharedKeywords,
+                        createdAt: meta?.createdAt
+                          ? new Date(meta.createdAt)
+                          : cand?.createdAt
+                            ? new Date(cand.createdAt)
+                            : new Date(),
+                      };
+                    }),
+                  };
                 }
               }
             }
@@ -1996,6 +2122,7 @@ export class ComplaintService {
         ? new mongoose.Types.ObjectId(context.actorId)
         : null;
 
+      const confirmedAt = new Date();
       const updated = await ComplaintModel.findOneAndUpdate(
         { _id: complaintId, status: previousStatus, isDuplicate: false },
         {
@@ -2003,6 +2130,9 @@ export class ComplaintService {
             isDuplicate: true,
             primaryComplaintId: primary._id,
             status: ComplaintStatus.REJECTED,
+            duplicateReviewStatus: 'CONFIRMED_DUPLICATE',
+            duplicateReviewedById: actorObjId,
+            duplicateReviewedAt: confirmedAt,
           },
           $push: {
             statusHistory: {
@@ -2010,12 +2140,27 @@ export class ComplaintService {
               toStatus: ComplaintStatus.REJECTED,
               changedById: actorObjId,
               comment,
-              createdAt: new Date(),
+              createdAt: confirmedAt,
             },
           },
         },
         { returnDocument: 'after', ...sessionOpt }
       );
+
+      // Mark matching candidate similarity entry as CONFIRMED if present
+      if (updated && Array.isArray(updated.ai?.candidateSimilarities)) {
+        const matchedCand = updated.ai.candidateSimilarities.find(
+          (cs: any) => cs.candidateId?.toString() === primary._id.toString()
+        );
+        if (matchedCand) {
+          matchedCand.reviewStatus = 'CONFIRMED';
+          matchedCand.reviewedById = actorObjId;
+          matchedCand.reviewedAt = confirmedAt;
+          if (typeof updated.save === 'function') {
+            await updated.save(sessionOpt);
+          }
+        }
+      }
 
       // Consistently register citizen upvote for primary complaint
       try {
