@@ -4,6 +4,7 @@ import { Role } from '../constants/roles.js';
 export interface IUser {
   email: string;
   phone?: string | null;
+  googleId?: string | null;
   passwordHash: string;
   fullName: string;
   role: Role;
@@ -34,6 +35,12 @@ const UserSchema = new Schema<IUser>(
       type: String,
       required: [true, 'Password hash is required'],
       select: false,
+    },
+    googleId: {
+      type: String,
+      unique: true,
+      sparse: true,
+      default: null,
     },
     fullName: {
       type: String,

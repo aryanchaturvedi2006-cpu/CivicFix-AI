@@ -47,4 +47,6 @@ router.get(
   AuthController.getMe
 );
 
+router.post('/google', authRateLimiter, AuthController.googleLogin);
+
 export const authRoutes = router;

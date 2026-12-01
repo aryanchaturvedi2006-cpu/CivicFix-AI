@@ -275,6 +275,20 @@ export function SubmitPage() {
   const [position, setPosition] = useState<[number, number]>(JAIPUR_COORDINATES);
   const [files, setFiles] = useState<File[]>([]);
   const [prediction, setPrediction] = useState<any>(null);
+  const [duplicateCheck, setDuplicateCheck] = useState<{
+    hasPotentialDuplicates: boolean;
+    warningMessage: string | null;
+    suggestions: Array<{
+      trackingNumber?: string;
+      title: string;
+      category: string;
+      status: string;
+      similarityScore: number;
+      distanceMeters?: number | null;
+      address?: string;
+    }>;
+  } | null>(null);
+  const [checkingDuplicates, setCheckingDuplicates] = useState(false);
   const [busy, setBusy] = useState(false);
   const [locationNotice, setLocationNotice] = useState<string | null>(null);
 
@@ -301,6 +315,31 @@ export function SubmitPage() {
     const timer = setTimeout(predict, 600);
     return () => clearTimeout(timer);
   }, [title, description]);
+
+  useEffect(() => {
+    if (title.trim().length < 5 || description.trim().length < 15) {
+      setDuplicateCheck(null);
+      return;
+    }
+    const timer = setTimeout(async () => {
+      setCheckingDuplicates(true);
+      try {
+        const { data } = await api.post('/complaints/check-duplicates', {
+          title: title.trim(),
+          description: description.trim(),
+          category,
+          latitude: position[0],
+          longitude: position[1],
+        });
+        setDuplicateCheck(data.data || null);
+      } catch {
+        // Non-blocking advisory check
+      } finally {
+        setCheckingDuplicates(false);
+      }
+    }, 700);
+    return () => clearTimeout(timer);
+  }, [title, description, category, position]);
 
   const handleLocationSelect = (coords: [number, number]) => {
     setPosition(coords);
@@ -336,6 +375,13 @@ export function SubmitPage() {
       const { data } = await api.post('/complaints', form);
       const trackingNumber = data.data?.trackingNumber;
       toast.success(`Complaint #${trackingNumber} created successfully`);
+      if (data.data?.duplicateWarning?.hasPotentialDuplicates) {
+        toast(
+          data.data.duplicateWarning.warningMessage ||
+            'Similar complaint(s) were detected nearby and flagged for admin review.',
+          { duration: 5000 }
+        );
+      }
       navigate(`/complaints/${data.data.id || data.data._id}`);
     } catch (error: any) {
       toast.error(error.response?.data?.error?.message || 'Could not submit complaint');
@@ -451,6 +497,56 @@ export function SubmitPage() {
             ))}
           </div>
         </Card>
+
+        {checkingDuplicates && (
+          <div className="muted" style={{ fontSize: '13px', marginBottom: '12px' }}>
+            Checking for similar nearby complaints...
+          </div>
+        )}
+
+        {duplicateCheck?.hasPotentialDuplicates && duplicateCheck.suggestions.length > 0 && (
+          <Card>
+            <div style={{ display: 'flex', alignItems: 'flex-start', gap: '10px', marginBottom: '10px' }}>
+              <AlertTriangle size={20} style={{ color: '#d97706', flexShrink: 0, marginTop: '2px' }} />
+              <div>
+                <h3 style={{ margin: 0, fontSize: '15px', color: '#92400e' }}>
+                  Potential Duplicate Complaints Detected
+                </h3>
+                <p className="muted" style={{ margin: '4px 0 0', fontSize: '13px' }}>
+                  {duplicateCheck.warningMessage ||
+                    'Similar complaints already exist nearby. You may still submit if this is a separate or ongoing issue.'}
+                </p>
+              </div>
+            </div>
+            <div style={{ display: 'grid', gap: '8px' }}>
+              {duplicateCheck.suggestions.map((s, idx) => (
+                <div
+                  key={`${s.trackingNumber || idx}`}
+                  style={{
+                    padding: '10px 12px',
+                    borderRadius: '8px',
+                    border: '1px solid #fde68a',
+                    background: '#fffbeb',
+                    fontSize: '13px',
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }}>
+                    <strong>{s.title}</strong>
+                    <span className="muted">
+                      {Math.round((s.similarityScore || 0) * 100)}% match
+                      {typeof s.distanceMeters === 'number' ? ` · ${Math.round(s.distanceMeters)}m away` : ''}
+                    </span>
+                  </div>
+                  <div className="muted" style={{ marginTop: '4px', fontSize: '12px' }}>
+                    {s.trackingNumber ? `#${s.trackingNumber} · ` : ''}
+                    {s.category} · {s.status}
+                    {s.address ? ` · ${s.address}` : ''}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </Card>
+        )}
 
         <button className="btn btn-primary btn-wide submit-button" disabled={busy}>
           <Send size={17} /> {busy ? t.submitting : t.submitComplaint}

@@ -361,7 +361,7 @@ export class DuplicateDetectionService {
         citizenSuggestions: [],
       };
     }
-    const query = typeof (findResult as any).sort === 'function' ? (findResult as any).sort({ createdAt: 1 }) : findResult;
+    const query = typeof (findResult as any).sort === 'function' ? (findResult as any).sort({ createdAt: -1 }) : findResult;
     const rawCandidates = typeof (query as any).limit === 'function' ? await (query as any).limit(20) : await query;
 
     if (!Array.isArray(rawCandidates) || rawCandidates.length === 0) {
@@ -655,7 +655,9 @@ export class DuplicateDetectionService {
         isDuplicate: Boolean(complaint.isDuplicate),
         duplicateReviewStatus: (complaint.duplicateReviewStatus || 'NONE') as DuplicateReviewStatus,
         hasDuplicateWarning: hasPendingWarning,
-        suggestions: fullSuggestions.map((s) => this.toCitizenSafeSuggestion(s)),
+        suggestions: fullSuggestions
+          .filter((s) => s.reviewStatus !== 'DISMISSED')
+          .map((s) => this.toCitizenSafeSuggestion(s)),
       };
     }
 
