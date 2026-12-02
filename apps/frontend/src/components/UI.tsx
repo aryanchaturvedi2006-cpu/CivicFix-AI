@@ -144,9 +144,23 @@ export function formatComplaintDateTime(value?: string | null): string {
   }).format(date);
 }
 
+function resolveMediaUrl(src: string): string {
+  if (!src) return src;
+  if (/^(https?:|data:|blob:)/i.test(src)) return src;
+  const apiUrl = import.meta.env.VITE_API_URL?.trim();
+  if (!apiUrl || !/^https?:/i.test(apiUrl)) return src;
+  try {
+    const backendOrigin = new URL(apiUrl).origin;
+    return `${backendOrigin}${src.startsWith('/') ? '' : '/'}${src}`;
+  } catch {
+    return src;
+  }
+}
+
 export function MediaImage({ src, alt }: { src: string; alt: string }) {
   const [failed, setFailed] = useState(false);
-  if (failed || !src) {
+  const resolvedSrc = resolveMediaUrl(src);
+  if (failed || !resolvedSrc) {
     return (
       <div
         style={{
@@ -168,5 +182,5 @@ export function MediaImage({ src, alt }: { src: string; alt: string }) {
       </div>
     );
   }
-  return <img src={src} alt={alt} onError={() => setFailed(true)} />;
+  return <img src={resolvedSrc} alt={alt} onError={() => setFailed(true)} />;
 }
