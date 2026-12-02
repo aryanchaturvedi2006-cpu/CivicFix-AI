@@ -327,10 +327,10 @@ export class AuthService {
         );
       }
 
-      if (user.role !== Role.CITIZEN) {
+      if (![Role.CITIZEN, Role.AUTHORITY, Role.ADMIN].includes(user.role)) {
         throw new ForbiddenError(
-          'Google Sign-In is restricted to Citizen accounts only.',
-          'GOOGLE_AUTH_CITIZEN_ONLY'
+          'Google Sign-In is not enabled for this account role.',
+          'GOOGLE_AUTH_ROLE_NOT_ALLOWED'
         );
       }
 
