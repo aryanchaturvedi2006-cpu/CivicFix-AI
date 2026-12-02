@@ -248,13 +248,6 @@ export function CivicMap({
         </div>
       )}
 
-      {!cartoApiKey && (
-        <div style={{ padding: '6px 12px', background: '#fef3c7', border: '1px solid #fde68a', borderRadius: '6px', fontSize: '12px', color: '#92400e', marginBottom: '8px', display: 'flex', alignItems: 'center', gap: '6px' }}>
-          <AlertCircle size={14} />
-          <span>VITE_CARTO_BASEMAPS_API_KEY is not configured. Using OpenStreetMap fallback tiles.</span>
-        </div>
-      )}
-
       {cartoApiKey && tileError && (
         <div style={{ padding: '6px 12px', background: '#fff1f2', border: '1px solid #fecdd3', borderRadius: '6px', fontSize: '12px', color: '#9f1239', marginBottom: '8px', display: 'flex', alignItems: 'center', gap: '6px' }}>
           <AlertCircle size={14} />
