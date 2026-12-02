@@ -217,7 +217,7 @@ router.post(
   '/:id/proof',
   authenticate,
   requireActiveUser,
-  authorize([Role.WORKER]),
+  authorize([Role.WORKER, Role.AUTHORITY, Role.ADMIN]),
   validate(uploadResolutionProofSchema),
   uploadResolutionProof,
   ComplaintController.uploadResolutionProof
