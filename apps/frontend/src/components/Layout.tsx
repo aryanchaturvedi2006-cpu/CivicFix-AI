@@ -237,6 +237,20 @@ export default function Layout() {
         </div>
       </header>
       <main><Outlet /></main>
+      <footer
+        style={{
+          borderTop: '1px solid rgba(148, 163, 184, 0.25)',
+          padding: '1rem 1.5rem',
+          marginTop: '2rem',
+          display: 'flex',
+          justifyContent: 'center',
+          gap: '1.25rem',
+          fontSize: '0.85rem',
+        }}
+      >
+        <NavLink to="/privacy-policy">Privacy Policy</NavLink>
+        <NavLink to="/terms">Terms &amp; Conditions</NavLink>
+      </footer>
     </div>
   );
 }

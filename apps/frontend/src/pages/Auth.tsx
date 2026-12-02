@@ -383,6 +383,12 @@ export default function AuthPage({ registerMode = false }: { registerMode?: bool
             </button>
           )}
 
+          <div style={{ display: 'flex', justifyContent: 'center', gap: '1rem', fontSize: '0.85rem', marginTop: '0.75rem' }}>
+            <a href="/privacy-policy">Privacy Policy</a>
+            <span aria-hidden="true">·</span>
+            <a href="/terms">Terms &amp; Conditions</a>
+          </div>
+
           <div className="auth-skyline" aria-hidden="true">
             <svg viewBox="0 0 420 52" fill="none" xmlns="http://www.w3.org/2000/svg" width="100%" height="52">
               <path
