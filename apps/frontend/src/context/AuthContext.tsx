@@ -22,11 +22,33 @@ interface AuthState {
 
 const AuthContext = createContext<AuthState | null>(null);
 
+function getInitialUser(): User | null {
+  if (import.meta.env.DEV) {
+    const previewRole = new URLSearchParams(window.location.search).get('preview');
+    if (previewRole === 'citizen') {
+      return {
+        id: 'citizen-preview',
+        email: 'citizen-preview@example.test',
+        fullName: 'Citizen Preview',
+        role: 'CITIZEN',
+      };
+    }
+    if (previewRole === 'admin') {
+      return {
+        id: 'admin-preview',
+        email: 'admin-preview@example.test',
+        fullName: 'Admin Preview',
+        role: 'ADMIN',
+      };
+    }
+  }
+
+  const saved = localStorage.getItem('civicfix_user');
+  return saved ? JSON.parse(saved) : null;
+}
+
 export function AuthProvider({ children }: { children: ReactNode }) {
-  const [user, setUser] = useState<User | null>(() => {
-    const saved = localStorage.getItem('civicfix_user');
-    return saved ? JSON.parse(saved) : null;
-  });
+  const [user, setUser] = useState<User | null>(getInitialUser);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {

@@ -1,8 +1,8 @@
 import { FormEvent, useEffect, useState } from 'react';
 import toast from 'react-hot-toast';
-import { Camera, Send, Search, PlusCircle, CheckCircle2, Clock, AlertTriangle, ArrowRight, MapPin, CloudSun, FileText, Map, ExternalLink, Zap, Award, ListChecks } from 'lucide-react';
+import { Camera, Send, Search, PlusCircle, CheckCircle2, Clock, AlertTriangle, ArrowRight, MapPin, CloudSun, FileText, Map, Zap, Award, ListChecks } from 'lucide-react';
 import { api } from '../lib/api';
-import { Card, EmptyState, Loader, StatusBadge, formatComplaintDateTime, HAWA_MAHAL_HERO_URL, useIndiaTimeGreeting } from '../components/UI';
+import { Card, EmptyState, Loader, StatusBadge, formatComplaintDateTime, HAWA_MAHAL_HERO_URL } from '../components/UI';
 import { Link, useNavigate } from 'react-router-dom';
 import { CivicMap, JAIPUR_COORDINATES } from '../components/CivicMap';
 import { useAuth } from '../context/AuthContext';
@@ -11,7 +11,6 @@ import { useLanguage } from '../context/LanguageContext';
 export function HomePage() {
   const { user } = useAuth();
   const { t } = useLanguage();
-  const { greeting, time } = useIndiaTimeGreeting();
   const [complaints, setComplaints] = useState<any[]>([]);
   const [totalCount, setTotalCount] = useState(0);
   const [loading, setLoading] = useState(true);
@@ -60,197 +59,89 @@ export function HomePage() {
     ['RESOLVED', 'VERIFIED'].includes(c.status)
   ).length;
 
-  const resolutionRate = totalCount > 0 ? Math.round((resolvedReports / totalCount) * 100) : 0;
+  const mappedComplaints = complaints
+    .filter((item) => typeof item.latitude === 'number' && typeof item.longitude === 'number')
+    .slice(0, 100);
 
   return (
-    <div className="container">
-      <div className="page-heading" style={{ marginBottom: '16px', flexWrap: 'wrap' }}>
-        <div>
+    <div className="container citizen-dashboard">
+      <section className="dashboard-hero citizen-hero" style={{ backgroundImage: `url("${HAWA_MAHAL_HERO_URL}")` }}>
+        <div className="dashboard-hero-copy">
           <span className="eyebrow">CIVICFIX AI · JAIPUR</span>
-          <h1 style={{ margin: '4px 0 0' }}>{greeting}, {user?.fullName || 'Citizen'}</h1>
-        </div>
-        <div
-          aria-label="Current Indian Time"
-          style={{
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: '8px',
-            background: '#0f2942',
-            color: '#f8fafc',
-            padding: '8px 14px',
-            borderRadius: '20px',
-            fontSize: '13px',
-            fontWeight: 700,
-            fontVariantNumeric: 'tabular-nums',
-          }}
-        >
-          <Clock size={14} color="#5eead4" />
-          <span>{time} IST</span>
-        </div>
-      </div>
-
-      <section
-        className="hero"
-        style={{
-          backgroundImage: `url("${HAWA_MAHAL_HERO_URL}")`,
-        }}
-      >
-        <div className="hero-overlay" />
-        <div className="hero-content">
-          <p style={{ fontSize: '18px', fontWeight: 600, margin: 0 }}>
-            Your city, your voice. Report issues, track progress, and help make Jaipur cleaner, safer and better.
-          </p>
-          <div className="auth-location-badge" style={{ marginTop: '14px' }}>
-            <MapPin size={13} />
-            <span>Jaipur, Rajasthan</span>
+          <h1>Make Jaipur better,<br />one report at a time.</h1>
+          <p>Your city. Your voice. Help identify and resolve local civic issues.</p>
+          <div className="dashboard-hero-actions">
+            <Link to="/submit" className="btn btn-primary"><PlusCircle size={17} /> Report an Issue <ArrowRight size={16} /></Link>
+            <Link to="/map" className="btn btn-outline"><Map size={17} /> Explore Public Map</Link>
+          </div>
+          <div className="dashboard-highlights">
+            <span><Zap size={15} /> Quick &amp; Easy</span>
+            <span><CheckCircle2 size={15} /> Track Progress</span>
+            <span><MapPin size={15} /> Near You</span>
+            <span><Award size={15} /> Cleaner Jaipur</span>
           </div>
         </div>
+        <div className="dashboard-hero-location"><MapPin size={14} /> Hawa Mahal, Jaipur</div>
       </section>
 
-      <div className="dashboard-stats-4">
-        <Card>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', color: '#0f766e' }}>
-            <Clock size={18} />
-            <span>Active Complaints</span>
-          </div>
-          <strong>{loading ? '—' : activeReports}</strong>
-          <small>Under resolution</small>
+      <div className="dashboard-stats-4 civic-stat-cards">
+        <Card className="civic-stat-card stat-active">
+          <span className="stat-icon"><Clock size={21} /></span>
+          <div><span>Active Reports</span><strong>{loading ? '—' : activeReports}</strong><small>Awaiting resolution</small></div>
         </Card>
-        <Card>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', color: '#059669' }}>
-            <CheckCircle2 size={18} />
-            <span>Resolved Complaints</span>
-          </div>
-          <strong>{loading ? '—' : resolvedReports}</strong>
-          <small>Successfully resolved</small>
+        <Card className="civic-stat-card stat-resolved">
+          <span className="stat-icon"><CheckCircle2 size={21} /></span>
+          <div><span>Resolved Reports</span><strong>{loading ? '—' : resolvedReports}</strong><small>Successfully resolved</small></div>
         </Card>
-        <Card>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', color: '#d97706' }}>
-            <AlertTriangle size={18} />
-            <span>Total Complaints</span>
-          </div>
-          <strong>{loading ? '—' : totalCount}</strong>
-          <small>All time submissions</small>
+        <Card className="civic-stat-card stat-total">
+          <span className="stat-icon"><ListChecks size={21} /></span>
+          <div><span>Total Reports</span><strong>{loading ? '—' : totalCount}</strong><small>Your submissions</small></div>
         </Card>
-        <Card>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', color: '#0f766e' }}>
-            <CloudSun size={18} />
-            <span>Jaipur Weather</span>
-          </div>
-          <strong>{weather ? `${weather.temp}°C` : '—'}</strong>
-          <small>{weather ? weather.condition : 'Live weather unavailable'}</small>
+        <Card className="civic-stat-card stat-weather">
+          <span className="stat-icon"><CloudSun size={21} /></span>
+          <div><span>Jaipur Weather</span><strong>{weather ? `${weather.temp}°C` : '—'}</strong><small>{weather ? weather.condition : 'Live weather unavailable'}</small></div>
         </Card>
       </div>
 
-      <div className="dashboard-two-col">
-        <Card>
-          <h2 style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '18px', fontWeight: 700, borderLeft: '3px solid #0f766e', paddingLeft: '10px' }}>
-            <Zap size={18} color="#0f766e" />
-            <span>Quick Actions</span>
-          </h2>
-          <div className="quick-actions-grid">
-            <Link to="/submit" className="quick-action-card">
-              <span className="quick-action-icon"><PlusCircle size={18} /></span>
-              <b>Report an Issue</b>
-              <small style={{ color: '#64748b', fontSize: '12px' }}>Raise a new civic complaint</small>
-            </Link>
-            <Link to="/complaints" className="quick-action-card">
-              <span className="quick-action-icon"><FileText size={18} /></span>
-              <b>Track Complaints</b>
-              <small style={{ color: '#64748b', fontSize: '12px' }}>View My Complaints</small>
-            </Link>
-            <Link to="/map" className="quick-action-card">
-              <span className="quick-action-icon"><Map size={18} /></span>
-              <b>Public Map</b>
-              <small style={{ color: '#64748b', fontSize: '12px' }}>Explore Jaipur issues</small>
-            </Link>
+      <div className="citizen-dashboard-content">
+        <Card className="recent-reports-card">
+          <div className="section-title-row">
+            <div>
+              <h2><ListChecks size={21} /> Recent Civic Reports</h2>
+              <p>Latest issues you reported across Jaipur</p>
+            </div>
+            <Link to="/complaints" className="text-link">View all reports <ArrowRight size={15} /></Link>
           </div>
+          {loading ? <Loader /> : complaints.length === 0 ? (
+            <EmptyState title={t.noReportsYet} text={t.noReportsYetDesc} />
+          ) : (
+            <div className="recent-report-list">
+              {complaints.slice(0, 4).map((item) => (
+                <Link to={`/complaints/${item.id}`} className="recent-report-row" key={item.id}>
+                  <span className="report-category-icon"><MapPin size={18} /></span>
+                  <span className="report-row-title">
+                    <b>{item.title}</b>
+                    <small>{item.category?.replaceAll('_', ' ')} · {item.address || 'Jaipur'}</small>
+                  </span>
+                  <span className="report-row-date"><Clock size={14} /> {formatComplaintDateTime(item.createdAt)}</span>
+                  <StatusBadge status={item.status} />
+                </Link>
+              ))}
+            </div>
+          )}
         </Card>
 
-        <Card>
-          <h2 style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '18px', fontWeight: 700, borderLeft: '3px solid #0f766e', paddingLeft: '10px' }}>
-            <Award size={18} color="#0f766e" />
-            <span>Your Impact</span>
-          </h2>
-          <div className="impact-list">
-            <div className="impact-row">
-              <span>Reports Raised</span>
-              <b>{loading ? '—' : totalCount}</b>
+        <Card className="dashboard-map-card">
+          <div className="section-title-row">
+            <div>
+              <h2><Map size={21} /> Your Report Map</h2>
+              <p>Locations of your reported civic issues</p>
             </div>
-            <div className="impact-row">
-              <span>Issues Resolved</span>
-              <b>{loading ? '—' : resolvedReports}</b>
-            </div>
-            <div className="impact-row">
-              <span>Resolution Rate</span>
-              <b>{loading ? '—' : `${resolutionRate}%`}</b>
-            </div>
+            <Link to="/map" className="btn btn-outline btn-small">Open Map <ArrowRight size={14} /></Link>
           </div>
+          <CivicMap center={JAIPUR_COORDINATES} zoom={12} height="270px" markers={mappedComplaints} showLocateMe={false} showTileNotice={false} />
         </Card>
       </div>
-
-      <Card>
-        <div className="page-heading" style={{ marginBottom: '16px' }}>
-          <div>
-            <h2 style={{ margin: 0, display: 'flex', alignItems: 'center', gap: '8px', fontSize: '19px', fontWeight: 800, borderLeft: '3px solid #0f766e', paddingLeft: '10px' }}>
-              <ListChecks size={19} color="#0f766e" />
-              <span>{t.recentComplaints}</span>
-            </h2>
-            <p style={{ margin: '6px 0 0 13px', fontSize: '13px', color: '#64748b' }}>
-              Your latest reported issues and their current status.
-            </p>
-          </div>
-          <Link to="/complaints" className="btn btn-outline btn-small">
-            {t.viewAllMyReports} <ArrowRight size={14} />
-          </Link>
-        </div>
-
-        {loading ? (
-          <Loader />
-        ) : complaints.length === 0 ? (
-          <EmptyState
-            title={t.noReportsYet}
-            text={t.noReportsYetDesc}
-          />
-        ) : (
-          <div className="table-card" style={{ border: 'none', boxShadow: 'none' }}>
-            <table>
-              <thead>
-                <tr>
-                  <th>Complaint ID</th>
-                  <th>Issue Title</th>
-                  <th>{t.category}</th>
-                  <th>{t.status}</th>
-                  <th>Reported On</th>
-                  <th>Last Updated</th>
-                  <th>Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {complaints.slice(0, 3).map((item) => (
-                  <tr key={item.id}>
-                    <td>
-                      <Link to={`/complaints/${item.id}`} style={{ fontWeight: 800 }}>
-                        {item.trackingNumber}
-                      </Link>
-                    </td>
-                    <td>{item.title}</td>
-                    <td>{item.category?.replaceAll('_', ' ')}</td>
-                    <td><StatusBadge status={item.status} /></td>
-                    <td>{formatComplaintDateTime(item.createdAt)}</td>
-                    <td>{formatComplaintDateTime(item.updatedAt || item.createdAt)}</td>
-                    <td>
-                      <Link className="row-link" to={`/complaints/${item.id}`} aria-label="View complaint details">
-                        <ExternalLink size={15} />
-                      </Link>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </Card>
     </div>
   );
 }
@@ -394,16 +285,26 @@ export function SubmitPage() {
   };
 
   return (
-    <div className="container narrow">
-      <div className="page-heading">
+    <div className="container report-page">
+      <div className="report-heading">
+        <div className="report-heading-icon"><Send size={24} /></div>
         <div>
-          <span className="eyebrow">{t.reportTitle}</span>
+          <span className="eyebrow">CITIZEN REPORTING · JAIPUR</span>
           <h1>{t.reportHeading}</h1>
+          <p>Help us understand what’s happening in your neighbourhood.</p>
         </div>
       </div>
-      <form className="complaint-form" onSubmit={submit}>
+      <div className="report-stepper" aria-label="Report steps">
+        <span className="step-active"><b>01</b> Describe issue</span>
+        <i />
+        <span><b>02</b> Location</span>
+        <i />
+        <span><b>03</b> Evidence</span>
+      </div>
+      <form className="complaint-form report-form-grid" onSubmit={submit}>
+        <div className="report-form-main">
         <Card>
-          <h2>{t.issueDetails}</h2>
+          <h2><FileText size={20} /> {t.issueDetails}</h2>
           <label>
             {t.titleLabel}
             <input
@@ -452,7 +353,7 @@ export function SubmitPage() {
         </Card>
 
         <Card>
-          <h2>{t.locationSection}</h2>
+          <h2><MapPin size={20} /> {t.locationSection}</h2>
           <label>
             {t.addressLabel}
             <input
@@ -475,6 +376,7 @@ export function SubmitPage() {
             onLocateSuccess={handleLocateSuccess}
             height="400px"
             zoom={13}
+            showTileNotice={false}
           />
           <small style={{ color: '#64748b', display: 'block', marginTop: '6px', fontSize: '12px' }}>
             {t.mapTip}
@@ -482,7 +384,7 @@ export function SubmitPage() {
         </Card>
 
         <Card>
-          <h2>{t.photosSection}</h2>
+          <h2><Camera size={20} /> {t.photosSection}</h2>
           <label className="upload-box">
             <Camera size={28} />
             <b>{t.choosePhotos}</b>
@@ -550,8 +452,29 @@ export function SubmitPage() {
             </div>
           </Card>
         )}
+        </div>
 
-        <button className="btn btn-primary btn-wide submit-button" disabled={busy}>
+        <aside className="report-guidance">
+          <Card className="report-matters">
+            <h2>Your report matters</h2>
+            <p>A clear report helps the concerned department understand and investigate the problem.</p>
+            <ListChecks size={64} />
+          </Card>
+          <Card className="report-howto">
+            <h2><ListChecks size={20} /> How it works</h2>
+            <ol>
+              <li><b>Submit your report</b><span>Describe the issue and its location.</span></li>
+              <li><b>Report gets reviewed</b><span>Your report is assigned to the relevant department for action.</span></li>
+              <li><b>Track progress</b><span>Follow status and updates in My Complaints.</span></li>
+            </ol>
+          </Card>
+          <Card className="report-tip">
+            <h2><Zap size={20} /> Reporting tip</h2>
+            <p>Include a nearby landmark and a clear description. Add a photo for faster resolution.</p>
+          </Card>
+        </aside>
+
+        <button className="btn btn-primary submit-button report-submit" disabled={busy}>
           <Send size={17} /> {busy ? t.submitting : t.submitComplaint}
         </button>
       </form>

@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import toast from 'react-hot-toast';
-import { ExternalLink, Search, SlidersHorizontal, MapPin, Clock } from 'lucide-react';
+import { ExternalLink, Search, SlidersHorizontal, MapPin, Clock, AlertTriangle, CheckCircle2, ListChecks } from 'lucide-react';
 import { api } from '../lib/api';
 import { Card, EmptyState, Loader, PriorityBadge, StatusBadge, HAWA_MAHAL_HERO_URL, useIndiaTimeGreeting } from '../components/UI';
 import { useAuth } from '../context/AuthContext';
@@ -125,77 +125,49 @@ export function AuthorityDashboard() {
   }, [search, status, category, priority, sort]);
 
   return (
-    <div className="container">
-      <div className="page-heading" style={{ marginBottom: '16px', flexWrap: 'wrap' }}>
-        <div>
-          <span className="eyebrow">CIVICFIX AI · ADMINISTRATION</span>
-          <h1 style={{ margin: '4px 0 0' }}>{greeting}, {user?.fullName || 'Administrator'}</h1>
-        </div>
-        <div
-          aria-label="Current Indian Time"
-          style={{
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: '8px',
-            background: '#0f2942',
-            color: '#f8fafc',
-            padding: '8px 14px',
-            borderRadius: '20px',
-            fontSize: '13px',
-            fontWeight: 700,
-            fontVariantNumeric: 'tabular-nums',
-          }}
-        >
-          <Clock size={14} color="#5eead4" />
-          <span>{time} IST</span>
-        </div>
-      </div>
-
-      <section
-        className="hero"
-        style={{
-          backgroundImage: `url("${HAWA_MAHAL_HERO_URL}")`,
-          marginBottom: '24px',
-        }}
-      >
-        <div className="hero-overlay" />
-        <div className="hero-content">
-          <p style={{ fontSize: '18px', fontWeight: 600, margin: 0 }}>
-            Manage civic complaints, monitor progress, and help make Jaipur cleaner and better.
-          </p>
-          <div className="auth-location-badge" style={{ marginTop: '14px' }}>
-            <MapPin size={13} />
-            <span>Jaipur, Rajasthan</span>
+    <div className="container authority-dashboard">
+      <section className="dashboard-hero authority-hero" style={{ backgroundImage: `url("${HAWA_MAHAL_HERO_URL}")` }}>
+        <div className="dashboard-hero-copy">
+          <span className="eyebrow">CIVICFIX AI · JAIPUR ADMINISTRATION</span>
+          <h1>Make Jaipur better,<br />one report at a time.</h1>
+          <p>Good {greeting.toLowerCase().replace('good ', '')}, {user?.fullName || 'Administrator'}. Review reports, coordinate action, and keep the city moving.</p>
+          <div className="dashboard-hero-actions">
+            <Link to="/authority/analytics" className="btn btn-primary"><ListChecks size={17} /> View Insights <ExternalLink size={15} /></Link>
+            <Link to="/authority/map" className="btn btn-outline"><MapPin size={17} /> Complaint Map</Link>
+          </div>
+          <div className="dashboard-highlights">
+            <span><Clock size={15} /> Live operations</span>
+            <span><CheckCircle2 size={15} /> Track resolutions</span>
+            <span><MapPin size={15} /> Jaipur, Rajasthan</span>
           </div>
         </div>
+        <div className="dashboard-hero-location"><Clock size={14} /> {time} IST</div>
       </section>
 
-      <div className="page-heading">
+      <div className="page-heading authority-section-heading">
         <div>
-          <span className="eyebrow">Authority Operations</span>
+          <span className="eyebrow">AUTHORITY OPERATIONS</span>
           <h1>Complaint control center</h1>
         </div>
-        <Link to="/authority/analytics" className="btn btn-outline">
-          Open analytics
-        </Link>
+        <Link to="/authority/analytics" className="text-link">View analytics <ExternalLink size={15} /></Link>
       </div>
 
-      <div className="metric-grid authority-metrics">
-        <Card>
-          <span>Total complaints</span>
-          <strong>{overview?.totalComplaints ?? '—'}</strong>
+      <div className="dashboard-stats-4 civic-stat-cards authority-metrics">
+        <Card className="civic-stat-card stat-total">
+          <span className="stat-icon"><ListChecks size={21} /></span>
+          <div><span>Total Reports</span><strong>{overview?.totalComplaints ?? '—'}</strong><small>Across Jaipur</small></div>
         </Card>
-        <Card>
-          <span>In progress</span>
-          <strong>{overview?.inProgressComplaints ?? '—'}</strong>
+        <Card className="civic-stat-card stat-active">
+          <span className="stat-icon"><Clock size={21} /></span>
+          <div><span>In Progress</span><strong>{overview?.inProgressComplaints ?? '—'}</strong><small>Being addressed</small></div>
         </Card>
-        <Card>
-          <span>Resolved</span>
-          <strong>{overview?.resolvedComplaints ?? '—'}</strong>
+        <Card className="civic-stat-card stat-resolved">
+          <span className="stat-icon"><CheckCircle2 size={21} /></span>
+          <div><span>Resolved</span><strong>{overview?.resolvedComplaints ?? '—'}</strong><small>Successfully resolved</small></div>
         </Card>
-        <Card className="alert-card">
-          <span>Overdue / escalated</span>
-          <strong>{overview?.overdueComplaints ?? '—'}</strong>
+        <Card className="civic-stat-card stat-overdue">
+          <span className="stat-icon"><AlertTriangle size={21} /></span>
+          <div><span>Overdue / Escalated</span><strong>{overview?.overdueComplaints ?? '—'}</strong><small>Needs attention</small></div>
         </Card>
       </div>
 
@@ -236,38 +208,54 @@ export function AuthorityDashboard() {
       ) : !items.length ? (
         <EmptyState title="No complaints found" text="Try changing your search or filter options." />
       ) : (
-        <div className="table-card">
-          <table>
-            <thead>
-              <tr>
-                <th>{t.tracking}</th>
-                <th>{t.issue}</th>
-                <th>{t.ward}</th>
-                <th>{t.priority}</th>
-                <th>{t.status}</th>
-                <th></th>
-              </tr>
-            </thead>
-            <tbody>
-              {items.map((item) => (
-                <tr key={item.id} className={item.isEscalated ? 'escalated-row' : ''}>
-                  <td><b>{item.trackingNumber}</b></td>
-                  <td>{item.title}</td>
-                  <td>{item.wardNumber || 'Not assigned'}</td>
-                  <td>
-                    <PriorityBadge priority={item.priority} />
-                    {item.priority?.reasons?.[0] && <small className="priority-summary">{item.priority.reasons[0]}</small>}
-                  </td>
-                  <td><StatusBadge status={item.status} /></td>
-                  <td>
-                    <Link className="row-link" to={`/complaints/${item.id}`} aria-label="View complaint details">
-                      <ExternalLink size={16} />
-                    </Link>
-                  </td>
+        <div className="authority-dashboard-grid">
+          <div className="table-card authority-complaints-table">
+            <table>
+              <thead>
+                <tr>
+                  <th>{t.tracking}</th>
+                  <th>{t.issue}</th>
+                  <th>{t.ward}</th>
+                  <th>{t.priority}</th>
+                  <th>{t.status}</th>
+                  <th></th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {items.map((item) => (
+                  <tr key={item.id} className={item.isEscalated ? 'escalated-row' : ''}>
+                    <td><b>{item.trackingNumber}</b></td>
+                    <td>{item.title}</td>
+                    <td>{item.wardNumber || 'Not assigned'}</td>
+                    <td>
+                      <PriorityBadge priority={item.priority} />
+                      {item.priority?.reasons?.[0] && <small className="priority-summary">{item.priority.reasons[0]}</small>}
+                    </td>
+                    <td><StatusBadge status={item.status} /></td>
+                    <td>
+                      <Link className="row-link" to={`/complaints/${item.id}`} aria-label="View complaint details">
+                        <ExternalLink size={16} />
+                      </Link>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <Card className="authority-map-preview">
+            <div className="section-title-row">
+              <div><h2><MapPin size={20} /> Jaipur Complaint Map</h2><p>Reported issues across the city</p></div>
+              <Link to="/authority/map" className="btn btn-outline btn-small">Full map <ExternalLink size={14} /></Link>
+            </div>
+            <CivicMap
+              center={JAIPUR_COORDINATES}
+              zoom={12}
+              height="340px"
+              markers={items.filter((item) => typeof item.latitude === 'number' && typeof item.longitude === 'number')}
+              showLocateMe={false}
+              showTileNotice={false}
+            />
+          </Card>
         </div>
       )}
 

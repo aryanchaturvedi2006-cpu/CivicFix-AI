@@ -26,6 +26,7 @@ interface CivicMapProps {
   selectedPosition?: [number, number];
   onLocationSelect?: (coords: [number, number]) => void;
   showLocateMe?: boolean;
+  showTileNotice?: boolean;
   onLocateSuccess?: (coords: [number, number], address?: string) => void;
 }
 
@@ -148,6 +149,7 @@ export function CivicMap({
   selectedPosition,
   onLocationSelect,
   showLocateMe = true,
+  showTileNotice = true,
   onLocateSuccess,
 }: CivicMapProps) {
   const cartoApiKey = import.meta.env.VITE_CARTO_BASEMAPS_API_KEY?.trim() || '';
@@ -248,7 +250,7 @@ export function CivicMap({
         </div>
       )}
 
-      {cartoApiKey && tileError && (
+      {showTileNotice && cartoApiKey && tileError && (
         <div style={{ padding: '6px 12px', background: '#fff1f2', border: '1px solid #fecdd3', borderRadius: '6px', fontSize: '12px', color: '#9f1239', marginBottom: '8px', display: 'flex', alignItems: 'center', gap: '6px' }}>
           <AlertCircle size={14} />
           <span>CARTO basemap tiles failed to load (check API key). Switched to OpenStreetMap fallback.</span>
