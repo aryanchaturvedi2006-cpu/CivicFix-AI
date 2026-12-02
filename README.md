@@ -9,6 +9,7 @@ The repository is a multi-service application: a React web client, a TypeScript/
 - [What the platform does](#what-the-platform-does)
 - [How a complaint moves through the system](#how-a-complaint-moves-through-the-system)
 - [Architecture](#architecture)
+- [Production deployments](#production-deployments)
 - [Repository layout](#repository-layout)
 - [Technology](#technology)
 - [Run the complete stack with Docker](#run-the-complete-stack-with-docker)
@@ -85,6 +86,17 @@ Browser
 - **Infrastructure** — Docker Compose definitions for MongoDB, the AI service, backend, and frontend.
 
 The backend exposes a versioned API under `/api/v1`; its liveness endpoint is also available at `/health`.
+
+## Production deployments
+
+| Service | URL |
+| --- | --- |
+| Frontend (Vercel main-branch domain) | <https://civic-fix-ai-git-main-aryanchaturvedi2006-cpus-projects.vercel.app> |
+| Frontend (Vercel deployment domain) | <https://civic-fix-4egpkwxx6-aryanchaturvedi2006-cpus-projects.vercel.app> |
+| Backend API base | <https://civicfix-ai-myoa.onrender.com/api/v1> |
+| Backend health | <https://civicfix-ai-myoa.onrender.com/health> |
+| AI service | <https://civicfix-ai-service-bjq1.onrender.com> |
+| AI service health | <https://civicfix-ai-service-bjq1.onrender.com/health> |
 
 ## Repository layout
 
